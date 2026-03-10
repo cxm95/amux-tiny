@@ -55,6 +55,8 @@ CC_UPLOADS = CC_HOME / "uploads"
 CC_NOTES = CC_HOME / "notes"
 CC_NOTES_PINS = CC_HOME / "notes" / ".pins.json"
 CC_MAP = CC_HOME / "map.json"
+KANBAN_PATH = CC_HOME / "kanban.md"
+TASKS_DIR = CC_HOME / "tasks"
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 CC_LOGS.mkdir(parents=True, exist_ok=True)
 CC_MEMORY.mkdir(parents=True, exist_ok=True)
@@ -66,14 +68,6 @@ UPLOAD_ALLOWED_EXTS = None  # None = allow all file types
 UPLOAD_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
 CLAUDE_HOME = Path.home() / ".claude"
 
-# S3 iCal public sync (optional — set AMUX_S3_BUCKET to enable)
-_S3_BUCKET = os.environ.get("AMUX_S3_BUCKET", "")
-_S3_KEY = os.environ.get("AMUX_S3_KEY", "amux/calendar.ics")
-_S3_REGION = os.environ.get("AMUX_S3_REGION", "us-east-1")
-_S3_CAL_URL = (
-    f"https://{_S3_BUCKET}.s3.{_S3_REGION}.amazonaws.com/{_S3_KEY}"
-    if _S3_BUCKET else ""
-)
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10MB per session
 SERVER_LOG = CC_LOGS / "server.log"
 _server_log_lock = threading.Lock()
@@ -204,683 +198,6 @@ _RB_VIDEOS_DIR = CC_HOME / "browser-videos"
 _RB_RECORDINGS_DIR = CC_HOME / "recordings"
 
 
-def _profile_has_state(profile_path: Path) -> bool:
-    """Return True if the Chromium profile has saved cookies (i.e. the user has logged in)."""
-    cookies = profile_path / "Default" / "Cookies"
-    return cookies.is_file() and cookies.stat().st_size > 4096
-
-
-def _ms_to_srt_ts(ms: int) -> str:
-    """Convert milliseconds to SRT timecode HH:MM:SS,mmm."""
-    h = ms // 3_600_000; ms %= 3_600_000
-    m = ms // 60_000;    ms %= 60_000
-    s = ms // 1_000;     ms %= 1_000
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-def _write_srt(captions: list, srt_path: str) -> None:
-    """Write a list of {start, end, text} dicts as an SRT subtitle file."""
-    lines = []
-    for i, c in enumerate(captions, 1):
-        lines.append(f"{i}\n{_ms_to_srt_ts(c['start'])} --> {_ms_to_srt_ts(c['end'])}\n{c['text']}")
-    Path(srt_path).write_text("\n\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _rb_process_video(webm: str, captions: list | None = None,
-                      profile: str | None = None, task: str | None = None) -> str:
-    """Convert WebM → MP4, burning in SRT captions if provided. Returns final path."""
-    global _rb_last_video
-    _RB_RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time())
-    mp4 = str(_RB_RECORDINGS_DIR / f"recording-{ts}.mp4")
-
-    ffmpeg_base = ["ffmpeg", "-y", "-i", webm,
-                   "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                   "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-
-    if captions:
-        srt_path = str(_RB_RECORDINGS_DIR / f"recording-{ts}.srt")
-        _write_srt(captions, srt_path)
-        # Escape SRT path for ffmpeg subtitle filter (colons need backslash on macOS)
-        srt_esc = srt_path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-        sub_filter = (f"subtitles='{srt_esc}':force_style="
-                      "'FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-                      "Outline=2,Shadow=1,Alignment=2,MarginV=40'")
-        try:
-            r = subprocess.run(
-                ffmpeg_base + ["-vf", sub_filter, mp4],
-                capture_output=True, timeout=180,
-            )
-            if r.returncode == 0 and os.path.exists(mp4):
-                _rb_last_video = mp4
-                _rb_write_recording_meta(mp4, profile, task)
-                return mp4
-        except Exception:
-            pass
-        # Fallback: no subtitle burn-in
-        mp4 = str(_RB_RECORDINGS_DIR / f"recording-{ts}-nosubs.mp4")
-
-    try:
-        r = subprocess.run(
-            ffmpeg_base + [mp4],
-            capture_output=True, timeout=180,
-        )
-        if r.returncode == 0 and os.path.exists(mp4):
-            _rb_last_video = mp4
-            _rb_write_recording_meta(mp4, profile, task)
-            return mp4
-    except Exception:
-        pass
-
-    _rb_last_video = webm
-    return webm
-
-
-def _rb_write_recording_meta(mp4_path: str, profile: str | None, task: str | None) -> None:
-    """Write a .json sidecar next to an MP4 recording with profile + task metadata."""
-    import json as _json
-    meta = {k: v for k, v in {"profile": profile or "default", "task": task}.items() if v}
-    try:
-        Path(mp4_path).with_suffix(".json").write_text(
-            _json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-        )
-    except Exception:
-        pass
-
-# ── Browser agent state ──
-_rb_agent_state: dict = {
-    "running": False, "task": "", "step": 0, "total_steps": 0,
-    "action": "", "done": False, "error": None, "video_ready": False,
-}
-_rb_agent_lock = threading.Lock()
-
-def _rb_agent_update(**kwargs):
-    with _rb_agent_lock:
-        _rb_agent_state.update(kwargs)
-
-def _run_browser_agent(task: str, start_url: str = "", max_steps: int = 25):
-    """Drive the browser with Claude tool-use, record everything, produce MP4."""
-    global _rb_last_video
-    try:
-        import anthropic
-    except ImportError as _e:
-        _rb_agent_update(running=False, error=f"anthropic not installed: {_e}", action="Error")
-        return
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        _rb_agent_update(running=False, error="ANTHROPIC_API_KEY not set", action="Error")
-        return
-
-    client = anthropic.Anthropic(api_key=api_key)
-    tools = [
-        {"name": "navigate", "description": "Navigate to a URL.",
-         "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
-        {"name": "click", "description": "Click at pixel coordinates (x, y). The viewport is 1280×800.",
-         "input_schema": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}, "required": ["x", "y"]}},
-        {"name": "type", "description": "Type text into the currently focused element.",
-         "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
-        {"name": "key", "description": "Press a keyboard key, e.g. Enter, Tab, Escape, ArrowDown.",
-         "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
-        {"name": "scroll", "description": "Scroll the page. dy > 0 scrolls down. Provide x,y to scroll over a specific area (e.g. x=580,y=400 for the email list in Gmail).",
-         "input_schema": {"type": "object", "properties": {"dy": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}}, "required": ["dy"]}},
-        {"name": "wait", "description": "Pause for ms milliseconds while content loads (max 5000).",
-         "input_schema": {"type": "object", "properties": {"ms": {"type": "number"}}, "required": ["ms"]}},
-        {"name": "done", "description": "Task complete — stop the browser and save the recording.",
-         "input_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
-    ]
-
-    messages: list = []
-    try:
-        _rb_agent_update(action="Starting browser…", total_steps=max_steps)
-        start_cmd: dict = {"action": "start", "url": start_url or "about:blank", "record": True}
-        with _rb_agent_lock:
-            prof = _rb_agent_state.get("_profile", _rb_profile)
-        if prof and prof != "default":
-            start_cmd["profile"] = prof
-        result = _rb_send(start_cmd, timeout=30.0)
-        if not result.get("ok"):
-            _rb_agent_update(running=False, error=result.get("error", "Browser start failed"))
-            return
-        for step in range(max_steps):
-            with _rb_agent_lock:
-                if not _rb_agent_state["running"]:
-                    break
-
-            _rb_agent_update(step=step + 1, action=f"Step {step+1}/{max_steps} — screenshot")
-            ss = _rb_send({"action": "screenshot"}, timeout=15.0)
-            if not ss.get("ok"):
-                time.sleep(1)
-                continue
-
-            _rb_agent_update(action=f"Step {step+1}/{max_steps} — thinking…")
-            messages.append({"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": ss["data"]}},
-                {"type": "text", "text":
-                    f"URL: {ss.get('url','')}\nTitle: {ss.get('title','')}\n\n"
-                    f"Task: {task}\n\n"
-                    f"Step {step+1} of up to {max_steps}. "
-                    "Continue working on the task. Call done() when finished."},
-            ]})
-
-            response = client.messages.create(
-                model="claude-sonnet-4-6", max_tokens=1024,
-                tools=tools, messages=messages,
-            )
-            messages.append({"role": "assistant", "content": response.content})
-
-            tool_results = []
-            done = False
-            for block in response.content:
-                if block.type != "tool_use":
-                    continue
-                name, inp, bid = block.name, block.input, block.id
-                label = f"{name}({', '.join(f'{k}={repr(v)}' for k,v in inp.items())})"
-                _rb_agent_update(action=f"Step {step+1} — {label}")
-
-                if name == "done":
-                    done = True
-                    tool_results.append({"type": "tool_result", "tool_use_id": bid, "content": "Done."})
-                    break
-                elif name == "navigate":
-                    r = _rb_send({"action": "navigate", "url": inp["url"]}, timeout=20.0)
-                elif name == "click":
-                    r = _rb_send({"action": "click", "x": inp["x"], "y": inp["y"]})
-                elif name == "type":
-                    r = _rb_send({"action": "type", "text": inp["text"]})
-                elif name == "key":
-                    r = _rb_send({"action": "key", "key": inp["key"]})
-                elif name == "scroll":
-                    r = _rb_send({"action": "scroll", "dy": inp["dy"],
-                                  "x": inp.get("x", 640), "y": inp.get("y", 400)})
-                elif name == "wait":
-                    time.sleep(min(float(inp.get("ms", 1000)), 5000) / 1000)
-                    r = {"ok": True}
-                else:
-                    r = {"ok": False, "error": f"unknown tool: {name}"}
-                tool_results.append({"type": "tool_result", "tool_use_id": bid, "content": json.dumps(r)})
-
-            if tool_results:
-                messages.append({"role": "user", "content": tool_results})
-            if done or response.stop_reason == "end_turn":
-                break
-
-    except Exception as e:
-        _rb_agent_update(error=str(e))
-    finally:
-        _rb_agent_update(action="Converting video…")
-        stop_result = _rb_send({"action": "stop"}, timeout=30.0)
-        _rb_last_video = None
-        webm = stop_result.get("videoPath")
-        captions = stop_result.get("captions") or []
-        if webm and os.path.exists(webm):
-            with _rb_agent_lock:
-                agent_prof = _rb_agent_state.get("_profile") or _rb_profile
-                agent_task = _rb_agent_state.get("task") or ""
-            _rb_process_video(webm, captions or None, profile=agent_prof, task=agent_task or None)
-        video_ready = bool(_rb_last_video)
-        _rb_agent_update(
-            running=False, done=True, video_ready=video_ready,
-            action="Video ready — click Download." if video_ready else "Done (no video).",
-        )
-
-_RB_AGENT_SCRIPT = r"""
-const { chromium } = require('PLAYWRIGHT_PATH');
-const { homedir } = require('os');
-const readline = require('readline');
-const path = require('path');
-
-let ctx = null, page = null;
-
-// ── Caption system ─────────────────────────────────────────────────────────
-// Captions are stored with ms-offset from recording start, returned on stop.
-let _captions = [];
-let _recordingStartMs = 0;
-function _addCaption(text, durationMs) {
-  if (!_recordingStartMs) return;
-  const startMs = Date.now() - _recordingStartMs;
-  _captions.push({ start: startMs, end: startMs + (durationMs || 3500), text });
-}
-
-// ── Cursor + click-ripple injection script ─────────────────────────────────
-// Injected via ctx.addInitScript() — runs on every page in the context.
-// Both elements are DOM nodes so they appear in Playwright's recordVideo output.
-const _CURSOR_RIPPLE_SCRIPT = `
-(function() {
-  'use strict';
-  var CURSOR_ID = '__amux_cursor__';
-  function _attachCursor() {
-    if (document.getElementById(CURSOR_ID)) return;
-    var el = document.createElement('div');
-    el.id = CURSOR_ID;
-    el.style.cssText = [
-      'position:fixed','pointer-events:none','z-index:2147483647',
-      'width:20px','height:20px','border-radius:50%',
-      'border:2.5px solid rgba(255,80,0,0.92)',
-      'background:rgba(255,80,0,0.18)',
-      'transform:translate(-50%,-50%)',
-      'transition:left 0.06s linear,top 0.06s linear',
-      'box-shadow:0 0 0 3px rgba(255,80,0,0.22)',
-      'left:-100px','top:-100px',
-    ].join(';');
-    document.body.appendChild(el);
-    return el;
-  }
-  var _cursorEl = null;
-  document.addEventListener('mousemove', function(e) {
-    if (!_cursorEl) _cursorEl = _attachCursor();
-    if (_cursorEl) { _cursorEl.style.left = e.clientX+'px'; _cursorEl.style.top = e.clientY+'px'; }
-  }, {capture:true, passive:true});
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function() { _cursorEl = _attachCursor(); });
-  } else { _cursorEl = _attachCursor(); }
-
-  var _styleEl = document.createElement('style');
-  _styleEl.textContent = '@keyframes __amux_ripple{0%{transform:translate(-50%,-50%) scale(0.2);opacity:1}100%{transform:translate(-50%,-50%) scale(2.8);opacity:0}}';
-  (document.head || document.documentElement).appendChild(_styleEl);
-  document.addEventListener('click', function(e) {
-    var r = document.createElement('div');
-    r.style.cssText = [
-      'position:fixed','pointer-events:none','z-index:2147483646',
-      'width:44px','height:44px','border-radius:50%',
-      'background:rgba(255,140,0,0.50)',
-      'border:3px solid rgba(255,140,0,0.88)',
-      'left:'+e.clientX+'px','top:'+e.clientY+'px',
-      'animation:__amux_ripple 0.65s ease-out forwards',
-    ].join(';');
-    document.body.appendChild(r);
-    setTimeout(function(){r.remove();}, 750);
-  }, {capture:true, passive:true});
-})();
-`;
-
-// ── Ghost cursor (smooth Bezier mouse movement) ────────────────────────────
-let _ghostCursor = null;
-try {
-  const gcPath = path.resolve(__dirname, 'node_modules/ghost-cursor-playwright');
-  const { createCursor } = require(gcPath);
-  _ghostCursor = createCursor;
-} catch(e) { /* not installed — fall back to linear interpolation */ }
-
-async function _smoothMove(targetPage, x, y) {
-  if (_ghostCursor && targetPage) {
-    try {
-      const cur = await _ghostCursor(targetPage);
-      await cur.actions.move({ x, y });
-      return;
-    } catch(e) { /* fallback */ }
-  }
-  // Linear interpolation fallback
-  const steps = 18;
-  for (let i = 1; i <= steps; i++) {
-    await targetPage.mouse.move(640 + (x - 640) * (i / steps), 400 + (y - 400) * (i / steps));
-    await targetPage.waitForTimeout(16);
-  }
-}
-
-function attachPageListeners(p) {
-  p.on('close', () => {
-    // If active page closed, switch to another open page
-    if (page === p && ctx) {
-      const pages = ctx.pages().filter(pg => !pg.isClosed());
-      if (pages.length > 0) page = pages[pages.length - 1];
-      else page = null;
-    }
-  });
-}
-
-function switchToPage(p) {
-  page = p;
-  attachPageListeners(p);
-}
-const PROFILES_DIR = homedir() + '/.amux/playwright-auth/profiles';
-const DEFAULT_PROFILE = homedir() + '/.amux/playwright-auth/profile';
-const VIDEOS_DIR = homedir() + '/.amux/browser-videos';
-const fs = require('fs');
-
-const rl = readline.createInterface({ input: process.stdin, terminal: false });
-rl.on('line', async (line) => {
-  let cmd;
-  try { cmd = JSON.parse(line); } catch(e) { respond({ok:false,error:'bad json'}); return; }
-  try {
-    switch (cmd.action) {
-      case 'start': {
-        if (ctx) { try { await ctx.close(); } catch(e) {} }
-        // Use named profile or default
-        let profilePath = DEFAULT_PROFILE;
-        if (cmd.profile) {
-          profilePath = PROFILES_DIR + '/' + cmd.profile.replace(/[^a-zA-Z0-9_-]/g, '');
-          fs.mkdirSync(profilePath, { recursive: true });
-        }
-        const headed = !!cmd.headed;
-        const record = !!cmd.record;
-        const ctxOpts = {
-          headless: !headed,
-          viewport: headed ? null : { width: 1280, height: 800 },
-          ignoreHTTPSErrors: true,
-          args: ['--no-first-run', '--disable-blink-features=AutomationControlled'],
-        };
-        if (record) {
-          fs.mkdirSync(VIDEOS_DIR, { recursive: true });
-          ctxOpts.recordVideo = { dir: VIDEOS_DIR, size: { width: 1280, height: 800 } };
-        }
-        ctx = await chromium.launchPersistentContext(profilePath, ctxOpts);
-        // Inject visible cursor + click-ripple into every page
-        if (record) {
-          await ctx.addInitScript(_CURSOR_RIPPLE_SCRIPT);
-          _captions = [];
-          _recordingStartMs = Date.now();
-        }
-        page = ctx.pages()[0] || await ctx.newPage();
-        attachPageListeners(page);
-        // Auto-switch to new tabs when they open
-        ctx.on('page', async (newPage) => {
-          switchToPage(newPage);
-          await newPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-        });
-        if (cmd.url) {
-          await page.goto(cmd.url, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(()=>{});
-        }
-        respond({ ok: true, url: headed ? '' : page.url(), title: headed ? '' : await page.title(), profile: cmd.profile || 'default', headed });
-        break;
-      }
-      case 'navigate': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.goto(cmd.url, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(()=>{});
-        await page.waitForTimeout(300);
-        respond({ ok: true, url: page.url(), title: await page.title() });
-        break;
-      }
-      case 'click': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        const pagesBefore = ctx ? ctx.pages().length : 0;
-        await page.mouse.move(cmd.x, cmd.y);
-        await page.waitForTimeout(150);
-        await page.mouse.click(cmd.x, cmd.y, { button: cmd.button || 'left' });
-        await page.waitForTimeout(400);
-        // If a new tab opened, ctx.on('page') already switched page; just wait for it to load
-        const pagesAfter = ctx ? ctx.pages().length : 0;
-        if (pagesAfter > pagesBefore) {
-          await page.waitForLoadState('domcontentloaded', {timeout: 8000}).catch(()=>{});
-          await page.waitForTimeout(500);
-        } else {
-          await page.waitForLoadState('domcontentloaded', {timeout: 5000}).catch(()=>{});
-          await page.waitForTimeout(800);
-        }
-        const tabs = ctx ? ctx.pages().filter(p => !p.isClosed()).map((p,i) => ({ i, url: p.url(), title: p.title() })) : [];
-        respond({ ok: true, url: page.url(), title: await page.title(), tabs });
-        break;
-      }
-      case 'type': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.keyboard.type(cmd.text, { delay: 30 });
-        await page.waitForTimeout(200);
-        respond({ ok: true });
-        break;
-      }
-      case 'key': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.keyboard.press(cmd.key);
-        await page.waitForTimeout(200);
-        respond({ ok: true });
-        break;
-      }
-      case 'scroll': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.mouse.move(cmd.x || 640, cmd.y || 400);
-        await page.mouse.wheel(0, cmd.dy || 300);
-        await page.waitForTimeout(400);
-        respond({ ok: true });
-        break;
-      }
-      case 'smooth_move': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await _smoothMove(page, cmd.x, cmd.y);
-        respond({ ok: true });
-        break;
-      }
-      case 'caption': {
-        // Add a timed caption to the recording (stored with ms offset from start)
-        _addCaption(cmd.text, cmd.duration_ms);
-        respond({ ok: true, count: _captions.length });
-        break;
-      }
-      case 'back': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(()=>{});
-        await page.waitForTimeout(300);
-        respond({ ok: true, url: page.url(), title: await page.title() });
-        break;
-      }
-      case 'forward': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(()=>{});
-        await page.waitForTimeout(300);
-        respond({ ok: true, url: page.url(), title: await page.title() });
-        break;
-      }
-      case 'reload': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(()=>{});
-        await page.waitForTimeout(300);
-        respond({ ok: true, url: page.url(), title: await page.title() });
-        break;
-      }
-      case 'screenshot': {
-        if (!page) { respond({ok:false,error:'no page'}); break; }
-        const buf = await page.screenshot({ type: 'jpeg', quality: 70 });
-        const allPages = ctx ? ctx.pages().filter(p => !p.isClosed()) : [];
-        const tabIdx = allPages.indexOf(page);
-        const tabs = await Promise.all(allPages.map(async (p, i) => ({ i, url: p.url(), title: await p.title() })));
-        respond({ ok: true, data: buf.toString('base64'), url: page.url(), title: await page.title(), tabs, activeTab: tabIdx });
-        break;
-      }
-      case 'tabs': {
-        if (!ctx) { respond({ok:false,error:'no context'}); break; }
-        const allPages = ctx.pages().filter(p => !p.isClosed());
-        const activeIdx = allPages.indexOf(page);
-        const tabs = await Promise.all(allPages.map(async (p, i) => ({ i, url: p.url(), title: await p.title() })));
-        respond({ ok: true, tabs, activeTab: activeIdx });
-        break;
-      }
-      case 'switch_tab': {
-        if (!ctx) { respond({ok:false,error:'no context'}); break; }
-        const allPages = ctx.pages().filter(p => !p.isClosed());
-        const idx = cmd.index;
-        if (idx < 0 || idx >= allPages.length) { respond({ok:false,error:'tab index out of range'}); break; }
-        switchToPage(allPages[idx]);
-        await page.bringToFront().catch(()=>{});
-        const buf = await page.screenshot({ type: 'jpeg', quality: 70 });
-        const tabs = await Promise.all(allPages.map(async (p, i) => ({ i, url: p.url(), title: await p.title() })));
-        respond({ ok: true, data: buf.toString('base64'), url: page.url(), title: await page.title(), tabs, activeTab: idx });
-        break;
-      }
-      case 'close_tab': {
-        if (!ctx) { respond({ok:false,error:'no context'}); break; }
-        const allPages = ctx.pages().filter(p => !p.isClosed());
-        const idx = cmd.index !== undefined ? cmd.index : allPages.indexOf(page);
-        if (idx >= 0 && idx < allPages.length) {
-          const toClose = allPages[idx];
-          if (toClose === page) {
-            // Switch to adjacent tab before closing
-            const next = allPages[idx + 1] || allPages[idx - 1];
-            if (next) switchToPage(next);
-          }
-          await toClose.close().catch(()=>{});
-        }
-        const remaining = ctx.pages().filter(p => !p.isClosed());
-        const tabs = await Promise.all(remaining.map(async (p, i) => ({ i, url: p.url(), title: await p.title() })));
-        const activeIdx = page ? remaining.indexOf(page) : 0;
-        if (page && !page.isClosed()) {
-          const buf = await page.screenshot({ type: 'jpeg', quality: 70 });
-          respond({ ok: true, data: buf.toString('base64'), url: page.url(), title: await page.title(), tabs, activeTab: activeIdx });
-        } else {
-          respond({ ok: true, tabs, activeTab: activeIdx });
-        }
-        break;
-      }
-      case 'stop': {
-        let videoPath = null;
-        const capturesCopy = [..._captions];
-        if (ctx) {
-          try {
-            const vid = page && page.video ? page.video() : null;
-            await ctx.close();
-            if (vid) { try { videoPath = await vid.path(); } catch(e) {} }
-          } catch(e) {}
-          ctx = null; page = null;
-        }
-        _captions = []; _recordingStartMs = 0;
-        respond({ ok: true, videoPath, captions: capturesCopy });
-        process.exit(0);
-        break;
-      }
-      default:
-        respond({ ok: false, error: 'unknown action: ' + cmd.action });
-    }
-  } catch(e) {
-    respond({ ok: false, error: e.message });
-  }
-});
-
-function respond(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
-}
-process.on('SIGTERM', () => { if (ctx) ctx.close().finally(() => process.exit(0)); });
-"""
-
-def _rb_send(cmd: dict, timeout: float = 20.0) -> dict:
-    """Send a command to the remote browser child process and return the JSON response."""
-    global _rb_proc
-    with _rb_lock:
-        if _rb_proc is None or _rb_proc.poll() is not None:
-            if cmd.get("action") != "start":
-                return {"ok": False, "error": "browser not running"}
-            # Start the child process
-            pw_path = str(Path(__file__).resolve().parent / "node_modules" / "playwright")
-            script = _RB_AGENT_SCRIPT.replace("PLAYWRIGHT_PATH", pw_path.replace("\\", "/"))
-            _rb_proc = subprocess.Popen(
-                ["node", "-e", script],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
-            )
-        proc = _rb_proc
-        try:
-            proc.stdin.write(json.dumps(cmd) + "\n")
-            proc.stdin.flush()
-            # Read one line of response (with timeout)
-            import select
-            ready, _, _ = select.select([proc.stdout], [], [], timeout)
-            if not ready:
-                return {"ok": False, "error": "timeout"}
-            line = proc.stdout.readline()
-            if not line:
-                _rb_proc = None
-                return {"ok": False, "error": "process exited"}
-            return json.loads(line)
-        except Exception as e:
-            _rb_proc = None
-            return {"ok": False, "error": str(e)}
-
-# Per-session token cache — refreshed every 30s, keyed by resolved dir
-_token_cache = {"data": {}, "timestamps": {}, "time": 0}
-_TOKEN_CACHE_TTL = 120
-
-def _refresh_token_cache():
-    """Rebuild per-directory token counts and last-activity timestamps from Claude JSONL files."""
-    now = time.time()
-    if now - _token_cache["time"] < _TOKEN_CACHE_TTL:
-        return
-    from datetime import datetime, timezone
-    result = {}
-    ts_result = {}
-    projects_dir = Path.home() / ".claude" / "projects"
-    if not projects_dir.is_dir():
-        _token_cache["data"] = result
-        _token_cache["timestamps"] = ts_result
-        _token_cache["time"] = now
-        return
-    # Only scan project dirs that registered sessions actually use
-    needed_proj_keys = set()
-    if CC_SESSIONS.is_dir():
-        for f in CC_SESSIONS.glob("*.env"):
-            cfg = parse_env_file(f)
-            raw_dir = cfg.get("CC_DIR", "")
-            if raw_dir:
-                needed_proj_keys.add(str(Path(raw_dir).expanduser().resolve()).replace("/", "-"))
-    for proj_dir in projects_dir.iterdir():
-        if not proj_dir.is_dir():
-            continue
-        if needed_proj_keys and proj_dir.name not in needed_proj_keys:
-            continue
-        # Find most recent JSONL
-        jsonl_files = sorted(proj_dir.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
-        if not jsonl_files:
-            continue
-        dir_total = 0
-        last_ts = 0
-        # Read tail of top 5 most recent JSONL files to cover multiple conversations
-        for jf in jsonl_files[:5]:
-            file_total = 0
-            file_last_ts = 0
-            try:
-                size = jf.stat().st_size
-                with jf.open("rb") as fh:
-                    offset = max(0, size - 200_000)
-                    if offset > 0:
-                        fh.seek(offset)
-                        fh.readline()  # skip partial line
-                    prev_sig = None
-                    for raw_line in fh:
-                        try:
-                            entry = json.loads(raw_line)
-                            # Track last Claude API call timestamp
-                            ts_str = entry.get("timestamp", "")
-                            if ts_str:
-                                try:
-                                    ts_unix = int(datetime.fromisoformat(
-                                        ts_str.replace("Z", "+00:00")
-                                    ).timestamp())
-                                    if ts_unix > last_ts:
-                                        last_ts = ts_unix
-                                    if ts_unix > file_last_ts:
-                                        file_last_ts = ts_unix
-                                except Exception:
-                                    pass
-                            usage = entry.get("message", {}).get("usage", {})
-                            if usage:
-                                sig = (usage.get("input_tokens", 0),
-                                       usage.get("cache_read_input_tokens", 0),
-                                       usage.get("output_tokens", 0))
-                                if sig == prev_sig:
-                                    continue
-                                prev_sig = sig
-                                t = (usage.get("input_tokens", 0)
-                                     + usage.get("cache_read_input_tokens", 0)
-                                     + usage.get("cache_creation_input_tokens", 0)
-                                     + usage.get("output_tokens", 0))
-                                file_total += t
-                                dir_total += t
-                            else:
-                                prev_sig = None
-                        except (json.JSONDecodeError, AttributeError):
-                            continue
-            except Exception:
-                continue
-            # Store per-conversation-ID totals so sessions with cc_conversation_id
-            # can look up their own JSONL directly (avoids sharing counts when
-            # multiple sessions share the same CC_DIR).
-            conv_id = jf.stem  # JSONL filename = Claude session UUID
-            result[(proj_dir.name, conv_id)] = file_total
-            if file_last_ts:
-                ts_result[(proj_dir.name, conv_id)] = file_last_ts
-        if dir_total > 0:
-            result[proj_dir.name] = dir_total
-        if last_ts > 0:
-            ts_result[proj_dir.name] = last_ts
-    _token_cache["data"] = result
-    _token_cache["timestamps"] = ts_result
-    _token_cache["time"] = now
 
 # ═══════════════════════════════════════════
 # SESSION FILE HELPERS
@@ -1019,53 +336,6 @@ def load_session_log(session: str) -> str:
 # ── Yolo auto-responder ──────────────────────────────────────────────────────
 # When a session runs with --dangerously-skip-permissions, some Claude Code
 # internal safety prompts still require a keypress. We detect and answer them.
-_YOLO_PROMPTS = [
-    # Claude Code internal safety prompts always show "Esc to cancel" UI chrome.
-    # Model-level direction questions never do. We require that marker so we never
-    # auto-answer open-ended questions where the model is asking for user guidance.
-    #
-    # Shell command substitution: "Command contains $() command substitution … Esc to cancel"
-    (re.compile(r'command contains.*command substitution.*esc to cancel', re.IGNORECASE | re.DOTALL), '1'),
-    # Generic tool proceed prompt: "Do you want to proceed? ❯ 1. Yes … Esc to cancel"
-    (re.compile(r'do you want to proceed.*esc to cancel', re.IGNORECASE | re.DOTALL), '1'),
-    # Leaked permission prompt: "Yes, and don't ask again … Esc to cancel"
-    (re.compile(r'yes.*and don.t ask again.*esc to cancel', re.IGNORECASE | re.DOTALL), '1'),
-]
-_YOLO_COOLDOWN = 6  # seconds between auto-responses per session
-_yolo_last_responded: dict = {}
-
-
-def _yolo_auto_respond():
-    """Check yolo sessions for known blocking prompts and auto-answer them."""
-    now = time.time()
-    for f in CC_SESSIONS.glob("*.env"):
-        name = f.stem
-        try:
-            if not is_running(name):
-                continue
-            if now - _yolo_last_responded.get(name, 0) < _YOLO_COOLDOWN:
-                continue
-            cfg = parse_env_file(f)
-            if '--dangerously-skip-permissions' not in cfg.get('CC_FLAGS', ''):
-                continue
-            raw = tmux_capture(name, 20)
-            if not raw:
-                continue
-            clean = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]|\x1b[^a-zA-Z]*[a-zA-Z]', '', raw)
-            for pattern, response in _YOLO_PROMPTS:
-                if pattern.search(clean):
-                    send_text(name, response)
-                    _yolo_last_responded[name] = now
-                    break
-        except Exception:
-            pass
-
-
-def _yolo_loop():
-    try:
-        _yolo_auto_respond()
-    except Exception:
-        pass
 
 
 def _push_alert(alert_type: str, session: str, message: str):
@@ -1324,49 +594,76 @@ def _snapshot_all_sessions():
             pass
 
 
+_snapshot_summary_counter: dict = {}  # {session_name: int} — how many snapshots since last summary
+
+def _summarize_session(session_name: str, task_id: str) -> str | None:
+    """Capture last 100 lines from tmux and ask LLM to summarize; append to task file."""
+    import urllib.request, urllib.error
+    output = tmux_capture(session_name, 5000)
+    if not output:
+        return None
+    clean = _STRIP_ANSI.sub("", output)
+    last_100 = "\n".join(clean.splitlines()[-100:])
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        # Mock mode: just record raw tail
+        summary = f"(mock) Terminal output tail:\n{last_100[:500]}"
+        _task_append_progress(task_id, session_name, summary)
+        return summary
+
+    req_body = json.dumps({
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 300,
+        "messages": [{
+            "role": "user",
+            "content": (
+                "Based on this terminal output from a Claude Code session, write a brief "
+                "summary (2-4 sentences) in Chinese of what was accomplished recently. "
+                "Be concrete: mention files changed, commands run, and results.\n\n"
+                f"```\n{last_100}\n```"
+            )
+        }]
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=req_body,
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    summary = data["content"][0]["text"].strip()
+    _task_append_progress(task_id, session_name, summary)
+    return summary
+
+
 def _snapshot_loop():
     try:
         _snapshot_all_sessions()
+        # Every 10 snapshots (~10 min), LLM-summarize sessions bound to tasks
+        for f in CC_SESSIONS.glob("*.env"):
+            name = f.stem
+            if not is_running(name):
+                continue
+            meta = _load_meta(name)
+            task_id = meta.get("task_id", "")
+            if not task_id:
+                continue
+            count = _snapshot_summary_counter.get(name, 0) + 1
+            _snapshot_summary_counter[name] = count
+            if count % 10 == 0:
+                threading.Thread(
+                    target=_summarize_session, args=(name, task_id), daemon=True
+                ).start()
     except Exception:
         pass
 
 
-def get_claude_stats(work_dir: str) -> dict:
-    """Get token usage and last activity from Claude Code session files for a directory."""
-    if not work_dir:
-        return {"tokens": 0, "last_active": ""}
-    # Map dir path to Claude project directory name
-    project_name = work_dir.replace("/", "-")
-    project_dir = CLAUDE_HOME / "projects" / project_name
-    if not project_dir.is_dir():
-        return {"tokens": 0, "last_active": ""}
-    # Find the most recent JSONL file
-    jsonl_files = sorted(project_dir.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
-    if not jsonl_files:
-        return {"tokens": 0, "last_active": ""}
-    # Sum tokens from most recent session, get last timestamp
-    total_in = 0
-    total_out = 0
-    last_ts = ""
-    try:
-        with jsonl_files[0].open() as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                    ts = entry.get("timestamp", "")
-                    if ts:
-                        last_ts = ts
-                    msg = entry.get("message", {})
-                    usage = msg.get("usage", {})
-                    if usage:
-                        total_in += usage.get("input_tokens", 0)
-                        total_in += usage.get("cache_read_input_tokens", 0)
-                        total_out += usage.get("output_tokens", 0)
-                except (json.JSONDecodeError, AttributeError):
-                    continue
-    except Exception:
-        pass
-    return {"tokens": total_in + total_out, "last_active": last_ts}
 
 
 _model_cache = {}  # {work_dir: (model, mtime, timestamp)}
@@ -1422,31 +719,6 @@ def detect_active_model(work_dir: str) -> str:
     return ""
 
 
-_TOKEN_BASELINE_FILE = CC_HOME / "token_baseline.json"
-
-
-def _load_token_baseline() -> dict:
-    if _TOKEN_BASELINE_FILE.exists():
-        try:
-            data = json.loads(_TOKEN_BASELINE_FILE.read_text())
-            from datetime import datetime
-            if data.get("date") == datetime.now().strftime("%Y-%m-%d"):
-                return data
-        except Exception:
-            pass
-    return {}
-
-
-def save_token_baseline(stats: dict):
-    from datetime import datetime
-    baseline = {"date": datetime.now().strftime("%Y-%m-%d"), "sessions": {}}
-    # Key by project dir (stable) not by display label (can change)
-    for s in stats.get("sessions", []):
-        key = s.get("proj_dir", s["name"])
-        baseline["sessions"][key] = {"input": s["input"], "output": s["output"]}
-    baseline["total_input"] = stats.get("total_input", 0)
-    baseline["total_output"] = stats.get("total_output", 0)
-    _TOKEN_BASELINE_FILE.write_text(json.dumps(baseline))
 
 
 # ═══════════════════════════════════════════
@@ -1967,277 +1239,6 @@ def _load_board_raw() -> dict:
     return {}
 
 
-# ── Report type registry ─────────────────────────────────────────────────────
-# Each entry: { label, description, vendors: { id: { label, color, env_vars, fetch } } }
-# To add a new report type, append an entry here — no other code changes needed.
-
-def _report_fetch_anyscale(cfg):
-    import json as _j, urllib.request as _ur
-    key = os.environ.get("AMUX_ANYSCALE_API_KEY", "")
-    if not key:
-        return {"name": "Anyscale", "error": "AMUX_ANYSCALE_API_KEY not set", "daily": [], "monthly": []}
-    try:
-        req = _ur.Request("https://console.anyscale.com/api/v2/billing_invoices?limit=12",
-                          headers={"Authorization": f"Bearer {key}"})
-        with _ur.urlopen(req, timeout=10) as r:
-            inv = _j.loads(r.read())
-        monthly = [{"month": i.get("period_start", "")[:7],
-                    "amount": float(i.get("amount_due", 0)) / 100}
-                   for i in inv.get("results", [])]
-        return {"name": "Anyscale", "daily": [], "monthly": monthly, "currency": "USD", "error": None}
-    except Exception as e:
-        return {"name": "Anyscale", "error": str(e), "daily": [], "monthly": []}
-
-
-def _report_fetch_render(cfg):
-    import json as _j, urllib.request as _ur
-    key = os.environ.get("AMUX_RENDER_API_KEY", "")
-    if not key:
-        return {"name": "Render", "error": "AMUX_RENDER_API_KEY not set", "daily": [], "monthly": []}
-    try:
-        req = _ur.Request("https://api.render.com/v1/billing/summary",
-                          headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
-        with _ur.urlopen(req, timeout=10) as r:
-            data = _j.loads(r.read())
-        monthly = [{"month": m.get("month", ""), "amount": float(m.get("total", 0))}
-                   for m in data.get("monthlyCharges", [])]
-        return {"name": "Render", "daily": [], "monthly": monthly, "currency": "USD", "error": None}
-    except Exception as e:
-        return {"name": "Render", "error": str(e), "daily": [], "monthly": []}
-
-
-def _report_fetch_mongo(cfg):
-    import json as _j, urllib.request as _ur, urllib.parse as _up
-    import hashlib as _hl, http.client as _hc, ssl as _ssl, time as _t
-    pub  = os.environ.get("AMUX_MONGO_PUBLIC_KEY", "")
-    priv = os.environ.get("AMUX_MONGO_PRIVATE_KEY", "")
-    org  = os.environ.get("AMUX_MONGO_ORG_ID", "")
-    if not (pub and priv and org):
-        return {"name": "MongoDB", "error": "AMUX_MONGO_PUBLIC_KEY / PRIVATE_KEY / ORG_ID not set",
-                "daily": [], "monthly": []}
-    try:
-        url = f"https://cloud.mongodb.com/api/atlas/v2/orgs/{org}/invoices?includePartialInvoices=true"
-        parsed = _up.urlparse(url)
-        # First pass to get Digest challenge
-        conn = _hc.HTTPSConnection(parsed.netloc, context=_ssl.create_default_context())
-        conn.request("GET", parsed.path + "?" + parsed.query,
-                     headers={"Accept": "application/vnd.atlas.2023-01-01+json"})
-        resp = conn.getresponse(); resp.read()
-        if resp.status == 401:
-            www = resp.getheader("WWW-Authenticate", "")
-            realm_m = re.search(r'realm="([^"]+)"', www)
-            nonce_m = re.search(r'nonce="([^"]+)"', www)
-            if realm_m and nonce_m:
-                realm, nonce = realm_m.group(1), nonce_m.group(1)
-                ha1  = _hl.md5(f"{pub}:{realm}:{priv}".encode()).hexdigest()
-                ha2  = _hl.md5(f"GET:{parsed.path}".encode()).hexdigest()
-                nc = "00000001"; cnonce = _hl.md5(str(_t.time()).encode()).hexdigest()[:8]
-                rh   = _hl.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode()).hexdigest()
-                auth = (f'Digest username="{pub}",realm="{realm}",nonce="{nonce}"'
-                        f',uri="{parsed.path}",qop=auth,nc={nc},cnonce="{cnonce}",response="{rh}"')
-                conn2 = _hc.HTTPSConnection(parsed.netloc, context=_ssl.create_default_context())
-                conn2.request("GET", parsed.path + "?" + parsed.query,
-                              headers={"Accept": "application/vnd.atlas.2023-01-01+json", "Authorization": auth})
-                resp = conn2.getresponse()
-        body_b = resp.read()
-        body_d = _j.loads(body_b)
-        monthly = [{"month": inv.get("startDate", "")[:7],
-                    "amount": float(inv.get("amountBilledCents", 0)) / 100}
-                   for inv in body_d.get("results", [])]
-        return {"name": "MongoDB", "daily": [], "monthly": monthly, "currency": "USD", "error": None}
-    except Exception as e:
-        return {"name": "MongoDB", "error": str(e), "daily": [], "monthly": []}
-
-
-def _report_fetch_gcp(cfg):
-    import json as _j, urllib.request as _ur, urllib.parse as _up
-    import base64 as _b64
-    from datetime import date, timedelta
-    sa_path = os.environ.get("AMUX_GCP_SA_KEY_PATH", "")
-    billing_acct = os.environ.get("AMUX_GCP_BILLING_ACCOUNT", "")
-    if not (sa_path and billing_acct):
-        return {"name": "GCP", "error": "AMUX_GCP_SA_KEY_PATH and AMUX_GCP_BILLING_ACCOUNT not set",
-                "daily": [], "monthly": []}
-    try:
-        import time as _t
-        with open(sa_path) as f:
-            sa = _j.load(f)
-        now = int(_t.time())
-        header  = _b64.urlsafe_b64encode(_j.dumps({"alg": "RS256", "typ": "JWT"}).encode()).rstrip(b"=")
-        payload = _b64.urlsafe_b64encode(_j.dumps({
-            "iss": sa["client_email"],
-            "scope": "https://www.googleapis.com/auth/cloud-billing.readonly",
-            "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 3600
-        }).encode()).rstrip(b"=")
-        try:
-            from cryptography.hazmat.primitives import serialization, hashes
-            from cryptography.hazmat.primitives.asymmetric import padding as _pad
-            pk = serialization.load_pem_private_key(sa["private_key"].encode(), password=None)
-            sig = _b64.urlsafe_b64encode(pk.sign(header + b"." + payload, _pad.PKCS1v15(), hashes.SHA256())).rstrip(b"=")
-        except ImportError:
-            return {"name": "GCP", "error": "cryptography package required: pip install cryptography",
-                    "daily": [], "monthly": []}
-        jwt = (header + b"." + payload + b"." + sig).decode()
-        tok_req = _ur.Request("https://oauth2.googleapis.com/token",
-            data=_up.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": jwt}).encode(),
-            headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with _ur.urlopen(tok_req, timeout=10) as r:
-            access_token = _j.loads(r.read())["access_token"]
-        start = (date.today().replace(day=1) - timedelta(days=365)).isoformat()
-        url = (f"https://cloudbilling.googleapis.com/v1/{billing_acct}/reports"
-               f"?interval.startDate={start}")
-        req = _ur.Request(url, headers={"Authorization": f"Bearer {access_token}"})
-        with _ur.urlopen(req, timeout=15) as r:
-            data = _j.loads(r.read())
-        monthly = [{"month": row.get("month", ""), "amount": float(row.get("costAmount", 0))}
-                   for row in data.get("reports", [])]
-        return {"name": "GCP", "daily": [], "monthly": monthly, "currency": "USD", "error": None}
-    except Exception as e:
-        return {"name": "GCP", "error": str(e), "daily": [], "monthly": []}
-
-
-def _report_fetch_qdrant(cfg):
-    import json as _j, urllib.request as _ur
-    key = os.environ.get("AMUX_QDRANT_CLOUD_API_KEY", "")
-    if not key:
-        return {"name": "Qdrant", "error": "AMUX_QDRANT_CLOUD_API_KEY not set", "daily": [], "monthly": []}
-    try:
-        req = _ur.Request("https://cloud.qdrant.io/public/v1/billing/invoices",
-                          headers={"api-key": key, "Accept": "application/json"})
-        with _ur.urlopen(req, timeout=10) as r:
-            data = _j.loads(r.read())
-        monthly = [{"month": inv.get("period", "")[:7], "amount": float(inv.get("total", 0))}
-                   for inv in data.get("invoices", [])]
-        return {"name": "Qdrant", "daily": [], "monthly": monthly, "currency": "USD", "error": None}
-    except Exception as e:
-        return {"name": "Qdrant", "error": str(e), "daily": [], "monthly": []}
-
-
-def _report_fetch_mixpeek_ops_all(cfg):
-    """Fetch all vendor spend from the Mixpeek ops server in a single HTTP call.
-
-    Returns {vendor_id: {name, monthly, daily, error}} — the same structure the
-    ops server's /dashboard/spend endpoint already returns.
-
-    Config keys (all optional):
-      ops_url   — override AMUX_MIXPEEK_OPS_URL env var
-      ops_token — override AMUX_MIXPEEK_OPS_TOKEN env var
-      months    — months of history (default 12)
-    """
-    import json as _j, urllib.request as _ur, ssl as _ssl
-    _VENDORS = ("render", "gcp_cloud_run", "mongodb_atlas", "gke", "qdrant_cloud")
-    url    = cfg.get("ops_url")   or os.environ.get("AMUX_MIXPEEK_OPS_URL", "")
-    token  = cfg.get("ops_token") or os.environ.get("AMUX_MIXPEEK_OPS_TOKEN", "")
-    months = int(cfg.get("months", 12))
-    if not url:
-        err = "AMUX_MIXPEEK_OPS_URL not set"
-        return {v: {"name": v, "error": err, "daily": [], "monthly": []} for v in _VENDORS}
-    try:
-        req = _ur.Request(
-            f"{url.rstrip('/')}/api/dashboard/spend?months={months}",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        ctx = _ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = _ssl.CERT_NONE
-        with _ur.urlopen(req, timeout=30, context=ctx) as resp:
-            return _j.loads(resp.read())
-    except Exception as e:
-        err = str(e)
-        return {v: {"name": v, "error": err, "daily": [], "monthly": []} for v in _VENDORS}
-
-
-def _report_fetch_posthog_all(cfg):
-    """Fetch PostHog product analytics from the Mixpeek ops server.
-
-    Returns {metric_id: {name, monthly, weekly, daily, error}} where each
-    metric contains user/event counts (not dollar amounts).
-
-    Config keys (all optional):
-      ops_url   — override AMUX_MIXPEEK_OPS_URL env var
-      ops_token — override AMUX_MIXPEEK_OPS_TOKEN env var
-      days      — days of history (default 90)
-    """
-    import json as _j, urllib.request as _ur, ssl as _ssl
-    _METRICS = ("active_users", "new_users", "total_events")
-    url   = cfg.get("ops_url")   or os.environ.get("AMUX_MIXPEEK_OPS_URL", "")
-    token = cfg.get("ops_token") or os.environ.get("AMUX_MIXPEEK_OPS_TOKEN", "")
-    days  = int(cfg.get("days", 90))
-    if not url:
-        err = "AMUX_MIXPEEK_OPS_URL not set"
-        return {m: {"name": m, "error": err, "daily": [], "weekly": [], "monthly": []} for m in _METRICS}
-    try:
-        req = _ur.Request(
-            f"{url.rstrip('/')}/api/dashboard/posthog?days={days}",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        ctx = _ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = _ssl.CERT_NONE
-        with _ur.urlopen(req, timeout=60, context=ctx) as resp:
-            return _j.loads(resp.read())
-    except Exception as e:
-        err = str(e)
-        return {m: {"name": m, "error": err, "daily": [], "weekly": [], "monthly": []} for m in _METRICS}
-
-
-# Registry maps type_id → metadata + vendor fetchers.
-# To add a new report type: add an entry here. The UI reads /api/reports/types dynamically.
-_REPORT_TYPE_REGISTRY = {
-    "infra-spend": {
-        "label": "Infrastructure Spend",
-        "description": "Aggregate cloud & infrastructure spend across vendors (daily/weekly/monthly)",
-        "vendors": {
-            "gcp":      {"label": "GCP",       "color": "#4285F4",
-                         "env_vars": ["AMUX_GCP_SA_KEY_PATH", "AMUX_GCP_BILLING_ACCOUNT"],
-                         "fetch": _report_fetch_gcp},
-            "anyscale": {"label": "Anyscale",  "color": "#FF6B35",
-                         "env_vars": ["AMUX_ANYSCALE_API_KEY"],
-                         "fetch": _report_fetch_anyscale},
-            "render":   {"label": "Render",    "color": "#46E3B7",
-                         "env_vars": ["AMUX_RENDER_API_KEY"],
-                         "fetch": _report_fetch_render},
-            "mongo":    {"label": "MongoDB",   "color": "#47A248",
-                         "env_vars": ["AMUX_MONGO_PUBLIC_KEY", "AMUX_MONGO_PRIVATE_KEY", "AMUX_MONGO_ORG_ID"],
-                         "fetch": _report_fetch_mongo},
-            "qdrant":   {"label": "Qdrant",    "color": "#DC244C",
-                         "env_vars": ["AMUX_QDRANT_CLOUD_API_KEY"],
-                         "fetch": _report_fetch_qdrant},
-        },
-    },
-    "mixpeek-vendor-spend": {
-        "label": "Mixpeek Vendor Spend",
-        "description": "Infrastructure vendor spend via Mixpeek ops server (Render, GCP Cloud Run, MongoDB Atlas, GKE Autopilot, Qdrant Cloud). Config: months (default 12), ops_url, ops_token.",
-        "report_fetch": _report_fetch_mixpeek_ops_all,
-        "vendors": {
-            "render":        {"label": "Render",        "color": "#46E3B7",
-                              "env_vars": ["AMUX_MIXPEEK_OPS_URL", "AMUX_MIXPEEK_OPS_TOKEN"]},
-            "gcp_cloud_run": {"label": "GCP Cloud Run", "color": "#4285F4", "env_vars": []},
-            "mongodb_atlas": {"label": "MongoDB Atlas", "color": "#47A248", "env_vars": []},
-            "gke":           {"label": "GKE Autopilot", "color": "#FF6B35", "env_vars": []},
-            "qdrant_cloud":  {"label": "Qdrant Cloud",  "color": "#DC244C", "env_vars": []},
-        },
-    },
-    "posthog-analytics": {
-        "label": "PostHog Analytics",
-        "description": "Product analytics — PostHog active/new users, total events, plus auth signups and new orgs from MongoDB (daily/weekly/monthly). Config: days (default 90), ops_url, ops_token.",
-        "report_fetch": _report_fetch_posthog_all,
-        "display": "count",
-        "vendors": {
-            "active_users":  {"label": "Active Users",  "color": "#F64E0F", "env_vars": []},
-            "new_users":     {"label": "New Users",     "color": "#1D4ED8", "env_vars": []},
-            "total_events":  {"label": "Total Events",  "color": "#059669", "env_vars": []},
-            "auth_signups":  {"label": "Auth Signups",  "color": "#7C3AED", "env_vars": []},
-            "auth_new_orgs": {"label": "New Orgs",      "color": "#D97706", "env_vars": []},
-        },
-    },
-    # Add more report types here, e.g.:
-    # "custom-http": {
-    #     "label": "Custom HTTP",
-    #     "description": "Fetch JSON from any URL and display as a chart",
-    #     "vendors": { ... },
-    # },
-}
 
 
 def _migrate_flat_to_sqlite():
@@ -2339,159 +1340,219 @@ _DEFAULT_STATUSES = [
     {"id": "discarded", "label": "Discarded"},
 ]
 
+_KANBAN_STATUSES = ["Doing", "Todo", "Backlog", "Done", "Discarded"]
+
+
+def _gen_task_id(title: str) -> str:
+    """Generate a semantic-slug-uuid task ID like 'fix-auth-a3f2b1c4'."""
+    import uuid, unicodedata
+    nfkd = unicodedata.normalize("NFKD", title.lower())
+    ascii_str = nfkd.encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_str).strip("-")[:30] or "task"
+    uid = uuid.uuid4().hex[:8]
+    return f"{slug}-{uid}"
+
+
+def _parse_kanban() -> dict:
+    """Parse kanban.md into {status_lower: [task_dict, ...]}."""
+    sections = {s.lower(): [] for s in _KANBAN_STATUSES}
+    if not KANBAN_PATH.exists():
+        return sections
+    current = None
+    for line in KANBAN_PATH.read_text().splitlines():
+        m = re.match(r"^## (.+)$", line)
+        if m:
+            current = m.group(1).strip().lower()
+            continue
+        if current is None:
+            continue
+        m = re.match(r"^- \[([ x])\] (\S+)(?: \[(P[0-3])\])?(?: \(sessions: ([^)]+)\))?: (.+)$", line)
+        if m:
+            done, tid, priority, sessions_str, title = m.groups()
+            sessions = [s.strip() for s in sessions_str.split(",")] if sessions_str else []
+            task = {
+                "id": tid,
+                "title": title.strip(),
+                "status": current,
+                "priority": priority or "P2",
+                "sessions": sessions,
+                "done": done == "x",
+            }
+            if current in sections:
+                sections[current].append(task)
+    return sections
+
+
+def _write_kanban(sections: dict):
+    """Write sections dict to kanban.md with exclusive file lock."""
+    import fcntl
+    KANBAN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for status in _KANBAN_STATUSES:
+        lines.append(f"## {status}")
+        for task in sections.get(status.lower(), []):
+            check = "x" if task.get("done") else " "
+            prio = task.get("priority", "P2")
+            sessions = task.get("sessions", [])
+            title = task.get("title", "")
+            sess_str = f" (sessions: {', '.join(sessions)})" if sessions else ""
+            lines.append(f"- [{check}] {task['id']} [{prio}]{sess_str}: {title}")
+        lines.append("")
+    content = "\n".join(lines) + "\n"
+    with open(KANBAN_PATH, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(content)
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _kanban_get(task_id: str) -> dict | None:
+    """Find a single task by ID across all sections."""
+    for tasks in _parse_kanban().values():
+        for t in tasks:
+            if t["id"] == task_id:
+                return t
+    return None
+
+
+def _kanban_create(title: str, status: str = "todo", priority: str = "P2", sessions: list = None) -> dict:
+    """Create a new task and write to kanban.md."""
+    task_id = _gen_task_id(title)
+    now = int(time.time())
+    status_key = status.lower()
+    task = {
+        "id": task_id,
+        "title": title,
+        "status": status_key,
+        "priority": priority,
+        "sessions": sessions or [],
+        "done": status_key in ("done", "discarded"),
+        "created": now,
+        "updated": now,
+    }
+    sections = _parse_kanban()
+    if status_key not in sections:
+        status_key = "todo"
+        task["status"] = status_key
+    sections[status_key].insert(0, task)
+    _write_kanban(sections)
+    _task_init_file(task_id, title)
+    return task
+
+
+def _kanban_update(task_id: str, **kwargs) -> dict | None:
+    """Update task fields; handles status moves across sections."""
+    sections = _parse_kanban()
+    for status_key, tasks in list(sections.items()):
+        for i, t in enumerate(tasks):
+            if t["id"] != task_id:
+                continue
+            new_status = kwargs.get("status", t["status"]).lower()
+            t["title"] = kwargs.get("title", t["title"])
+            t["priority"] = kwargs.get("priority", t["priority"])
+            if "sessions" in kwargs:
+                t["sessions"] = kwargs["sessions"]
+            t["updated"] = int(time.time())
+            if new_status != status_key:
+                tasks.pop(i)
+                t["status"] = new_status
+                t["done"] = new_status in ("done", "discarded")
+                target = new_status if new_status in sections else "todo"
+                sections[target].insert(0, t)
+            else:
+                tasks[i] = t
+            _write_kanban(sections)
+            return t
+    return None
+
+
+def _kanban_delete(task_id: str) -> bool:
+    """Move a task to Discarded (soft delete)."""
+    return _kanban_update(task_id, status="discarded") is not None
+
+
+def _task_init_file(task_id: str, title: str):
+    """Create the task progress file if it doesn't exist."""
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    p = TASKS_DIR / f"{task_id}.md"
+    if not p.exists():
+        p.write_text(f"# {task_id}: {title}\n\n## Progress Log\n")
+
+
+def _task_file(task_id: str) -> Path:
+    """Return path to task progress file."""
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    return TASKS_DIR / f"{task_id}.md"
+
+
+def _task_append_progress(task_id: str, session_name: str, summary: str):
+    """Append an LLM-generated progress summary to the task file."""
+    import fcntl, datetime
+    p = _task_file(task_id)
+    if not p.exists():
+        task = _kanban_get(task_id)
+        title = task["title"] if task else task_id
+        p.write_text(f"# {task_id}: {title}\n\n## Progress Log\n")
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    entry = f"\n### {now} · {session_name}\n{summary.strip()}\n"
+    with open(p, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(entry)
+        fcntl.flock(f, fcntl.LOCK_UN)
+
 
 def _load_board() -> list:
-    """Load all non-deleted issues from SQLite, with tags joined."""
-    db = get_db()
-    rows = db.execute(
-        """SELECT i.id, i.title, i.desc, i.status, i.session, i.creator,
-                  i.due, i.due_time, i.created, i.updated, i.owner_type,
-                  COALESCE(i.pinned, 0) AS pinned,
-                  GROUP_CONCAT(t.tag) AS tags_csv
-           FROM issues i
-           LEFT JOIN issue_tags t ON t.issue_id = i.id
-           WHERE i.deleted IS NULL
-           GROUP BY i.id
-           ORDER BY COALESCE(i.pinned, 0) DESC, i.updated DESC"""
-    ).fetchall()
+    """Load all tasks from kanban.md as a flat list for the board API."""
+    sections = _parse_kanban()
     result = []
-    for row in rows:
-        item = dict(row)
-        tags_csv = item.pop("tags_csv") or ""
-        item["tags"] = [t for t in tags_csv.split(",") if t]
-        result.append(item)
+    now = int(time.time())
+    for tasks in sections.values():
+        for t in tasks:
+            result.append({
+                "id": t["id"],
+                "title": t["title"],
+                "status": t["status"],
+                "priority": t.get("priority", "P2"),
+                "sessions": t.get("sessions", []),
+                "desc": "",
+                "session": t.get("sessions", [""])[0] if t.get("sessions") else "",
+                "creator": "",
+                "tags": [],
+                "created": now,
+                "updated": now,
+                "owner_type": "human",
+                "pinned": 0,
+            })
     return result
 
 
 def _load_board_statuses() -> list:
-    """Load kanban statuses from SQLite."""
-    db = get_db()
-    rows = db.execute("SELECT id, label FROM statuses ORDER BY position").fetchall()
-    return [dict(r) for r in rows] if rows else list(_DEFAULT_STATUSES)
+    """Return fixed kanban statuses."""
+    return list(_DEFAULT_STATUSES)
 
 
 def _item_by_id(bid: str) -> dict | None:
-    """Fetch a single non-deleted issue by id."""
-    db = get_db()
-    row = db.execute(
-        """SELECT i.id, i.title, i.desc, i.status, i.session, i.creator,
-                  i.due, i.due_time, i.created, i.updated, i.owner_type,
-                  COALESCE(i.pinned, 0) AS pinned,
-                  GROUP_CONCAT(t.tag) AS tags_csv
-           FROM issues i
-           LEFT JOIN issue_tags t ON t.issue_id = i.id
-           WHERE i.id = ? AND i.deleted IS NULL
-           GROUP BY i.id""",
-        (bid,),
-    ).fetchone()
-    if not row:
+    """Fetch a single task by ID from kanban.md."""
+    now = int(time.time())
+    t = _kanban_get(bid)
+    if not t:
         return None
-    item = dict(row)
-    tags_csv = item.pop("tags_csv") or ""
-    item["tags"] = [t for t in tags_csv.split(",") if t]
-    return item
+    return {
+        "id": t["id"],
+        "title": t["title"],
+        "status": t["status"],
+        "priority": t.get("priority", "P2"),
+        "sessions": t.get("sessions", []),
+        "desc": "",
+        "session": t.get("sessions", [""])[0] if t.get("sessions") else "",
+        "creator": "",
+        "tags": [],
+        "created": now,
+        "updated": now,
+        "owner_type": "human",
+        "pinned": 0,
+    }
 
 
-def _prefix_from_session(session: str) -> str:
-    """Derive issue key prefix from session name (e.g. 'my-project' → 'MP')."""
-    words = [w for w in re.split(r"[-_\s]+", session) if w] if session else []
-    if not words:
-        return "AMUX"
-    if len(words) == 1:
-        return re.sub(r"[^A-Z0-9]", "", words[0].upper())[:5] or "AMUX"
-    return re.sub(r"[^A-Z0-9]", "", "".join(w[0] for w in words).upper())[:5] or "AMUX"
-
-
-def _next_issue_id(prefix: str) -> str:
-    """Atomically get and increment the counter for a prefix; return next id."""
-    db = get_db()
-    db.execute(
-        "INSERT OR IGNORE INTO issue_counters (prefix, next_n) VALUES (?, 1)", (prefix,)
-    )
-    row = db.execute(
-        "UPDATE issue_counters SET next_n = next_n + 1 WHERE prefix = ? RETURNING next_n - 1",
-        (prefix,),
-    ).fetchone()
-    db.commit()
-    return f"{prefix}-{row[0] if row else 1}"
-
-
-def _generate_ical() -> str:
-    """Generate iCal text from board items that have due dates."""
-    items = [i for i in _load_board() if i.get("due")]
-    lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//amux//amux calendar//EN",
-        "CALSCALE:GREGORIAN",
-        "METHOD:PUBLISH",
-        "X-WR-CALNAME:amux Board",
-        "X-WR-CALDESC:amux board items with due dates",
-        "REFRESH-INTERVAL;VALUE=DURATION:PT15M",
-        "X-PUBLISHED-TTL:PT15M",
-    ]
-    status_map = {"todo": "NEEDS-ACTION", "doing": "IN-PROCESS", "done": "COMPLETED"}
-    for item in items:
-        due = item["due"]
-        due_time = (item.get("due_time") or "").strip()
-        date_val = due.replace("-", "")
-        uid = item["id"] + "@amux"
-        summary = item.get("title", "").replace(",", "\\,").replace(";", "\\;").replace("\n", "\\n")
-        idesc = item.get("desc", "").replace(",", "\\,").replace(";", "\\;").replace("\n", "\\n")
-        vstatus = status_map.get(item.get("status", "todo"), "NEEDS-ACTION")
-        if due_time and re.match(r"^\d{2}:\d{2}$", due_time):
-            hh, mm = due_time.split(":")
-            dt_start = f"{date_val}T{hh}{mm}00"
-            ev_lines = [
-                "BEGIN:VEVENT",
-                f"UID:{uid}",
-                f"DTSTART:{dt_start}",
-                "DURATION:PT1H",
-                f"SUMMARY:{summary}",
-                f"DESCRIPTION:{idesc}",
-                f"STATUS:{vstatus}",
-                "END:VEVENT",
-            ]
-        else:
-            ev_lines = [
-                "BEGIN:VEVENT",
-                f"UID:{uid}",
-                f"DTSTART;VALUE=DATE:{date_val}",
-                f"DTEND;VALUE=DATE:{date_val}",
-                f"SUMMARY:{summary}",
-                f"DESCRIPTION:{idesc}",
-                f"STATUS:{vstatus}",
-                "END:VEVENT",
-            ]
-        lines += ev_lines
-    lines.append("END:VCALENDAR")
-    return "\r\n".join(lines) + "\r\n"
-
-
-def _upload_ical_to_s3():
-    """Upload the iCal feed to a public S3 bucket (if configured)."""
-    if not _S3_BUCKET:
-        return
-    try:
-        import boto3, hashlib, base64
-        ical = _generate_ical()
-        body = ical.encode("utf-8")
-        # ContentMD5 lets S3 verify the upload and sets the ETag to the content MD5,
-        # enabling efficient conditional GETs (If-None-Match) by Google Calendar.
-        content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode()
-        s3 = boto3.client("s3", region_name=_S3_REGION)
-        s3.put_object(
-            Bucket=_S3_BUCKET,
-            Key=_S3_KEY,
-            Body=body,
-            ContentType="text/calendar; charset=utf-8",
-            ContentMD5=content_md5,
-            # Allow 15-min caching; ETag + Last-Modified enable conditional revalidation
-            CacheControl="public, max-age=900, must-revalidate",
-        )
-        slog(f"iCal uploaded to s3://{_S3_BUCKET}/{_S3_KEY}")
-    except Exception as e:
-        slog(f"S3 iCal upload failed: {e}")
 
 
 
@@ -2713,351 +1774,12 @@ def _scheduler_loop():
         except Exception as e:
             slog(f"[sched] scheduler loop error: {e}")
 
-def _push_ical_bg():
-    """Trigger S3 iCal upload in a background thread."""
-    if _S3_BUCKET:
-        threading.Thread(target=_upload_ical_to_s3, daemon=True).start()
 
 
-def get_daily_token_stats() -> dict:
-    """Get today's token usage across all Claude Code sessions and amux sessions."""
-    from datetime import datetime, timezone
-    today = datetime.now().strftime("%Y-%m-%d")
-    projects_dir = CLAUDE_HOME / "projects"
-    if not projects_dir.is_dir():
-        return {"today": today, "total_tokens": 0, "total_input": 0, "total_output": 0, "sessions": []}
-
-    # Get amux session dirs for labeling (multiple sessions can share a dir)
-    amux_dirs = {}  # resolved_dir -> list of session names
-    for f in CC_SESSIONS.glob("*.env"):
-        cfg = parse_env_file(f)
-        d = cfg.get("CC_DIR", "")
-        if d:
-            resolved = str(Path(d).expanduser().resolve()).replace("/", "-")
-            amux_dirs.setdefault(resolved, []).append(f.stem)
-
-    total_in = 0
-    total_out = 0
-    session_stats = []
-
-    for proj_dir in projects_dir.iterdir():
-        if not proj_dir.is_dir():
-            continue
-        proj_in = 0
-        proj_out = 0
-        for jf in proj_dir.glob("*.jsonl"):
-            # Quick check: skip files not modified today
-            try:
-                mtime = datetime.fromtimestamp(jf.stat().st_mtime)
-                if mtime.strftime("%Y-%m-%d") != today:
-                    continue
-            except Exception:
-                continue
-            try:
-                prev_usage_sig = None
-                with jf.open() as f:
-                    for line in f:
-                        try:
-                            entry = json.loads(line)
-                            ts = entry.get("timestamp", "")
-                            if not ts or not ts.startswith(today):
-                                msg = entry.get("message", {})
-                                if not msg.get("usage"):
-                                    prev_usage_sig = None
-                                continue
-                            msg = entry.get("message", {})
-                            usage = msg.get("usage", {})
-                            if usage:
-                                # Deduplicate: Claude Code logs thinking + tool_use
-                                # as separate entries with identical usage
-                                sig = (usage.get("input_tokens", 0),
-                                       usage.get("cache_read_input_tokens", 0),
-                                       usage.get("output_tokens", 0))
-                                if sig == prev_usage_sig:
-                                    continue
-                                prev_usage_sig = sig
-                                proj_in += usage.get("input_tokens", 0)
-                                proj_in += usage.get("cache_creation_input_tokens", 0)
-                                proj_in += usage.get("cache_read_input_tokens", 0)
-                                proj_out += usage.get("output_tokens", 0)
-                            else:
-                                prev_usage_sig = None
-                        except (json.JSONDecodeError, AttributeError):
-                            continue
-            except Exception:
-                continue
-        if proj_in + proj_out > 0:
-            proj_name = proj_dir.name
-            amux_names = amux_dirs.get(proj_name, [])
-            if amux_names:
-                label = ", ".join(sorted(amux_names))
-            else:
-                # Show short path: ~/Dev/project instead of /Users/you/Dev/project
-                # proj_name is like "-Users-you-Dev" → "/Users/you/Dev"
-                full = "/" + proj_name.lstrip("-").replace("-", "/")
-                home = str(Path.home())
-                label = "~" + full[len(home):] if full.startswith(home) else full
-            session_stats.append({
-                "name": label,
-                "proj_dir": proj_name,
-                "amux": bool(amux_names),
-                "input": proj_in,
-                "output": proj_out,
-                "total": proj_in + proj_out,
-            })
-            total_in += proj_in
-            total_out += proj_out
-
-    # Subtract baseline if reset was used today
-    baseline = _load_token_baseline()
-    if baseline:
-        bl_sessions = baseline.get("sessions", {})
-        for s in session_stats:
-            # Try matching by proj_dir first (stable), then by label (legacy)
-            bl = bl_sessions.get(s["proj_dir"], bl_sessions.get(s["name"], {}))
-            s["input"] = max(0, s["input"] - bl.get("input", 0))
-            s["output"] = max(0, s["output"] - bl.get("output", 0))
-            s["total"] = s["input"] + s["output"]
-        total_in = max(0, total_in - baseline.get("total_input", 0))
-        total_out = max(0, total_out - baseline.get("total_output", 0))
-
-    session_stats = [s for s in session_stats if s["total"] > 0]
-    session_stats.sort(key=lambda s: s["total"], reverse=True)
-    amux_tokens = sum(s["total"] for s in session_stats if s["amux"])
-    return {
-        "today": today,
-        "total_tokens": total_in + total_out,
-        "total_input": total_in,
-        "total_output": total_out,
-        "amux_tokens": amux_tokens,
-        "sessions": session_stats,
-    }
 
 
-_metrics_cache: dict = {}
-_metrics_cache_lock = threading.Lock()
-_metrics_cache_ts: float = 0.0
-_METRICS_TTL = 8.0  # seconds
 
 
-def _refresh_metrics_cache() -> None:
-    """Build metrics in a background thread and store in cache."""
-    global _metrics_cache, _metrics_cache_ts
-    data = _build_system_metrics()
-    with _metrics_cache_lock:
-        _metrics_cache = data
-        _metrics_cache_ts = time.time()
-
-
-def get_system_metrics() -> dict:
-    """Return cached metrics (stale-while-revalidate). First call blocks briefly."""
-    global _metrics_cache, _metrics_cache_ts
-    now = time.time()
-    with _metrics_cache_lock:
-        cache_age = now - _metrics_cache_ts
-        cached = dict(_metrics_cache)
-
-    if not cached:
-        # Cold start: build synchronously so we return real data
-        data = _build_system_metrics()
-        with _metrics_cache_lock:
-            _metrics_cache = data
-            _metrics_cache_ts = time.time()
-        return data
-
-    # Trigger background refresh if stale
-    if cache_age > _METRICS_TTL:
-        t = threading.Thread(target=_refresh_metrics_cache, daemon=True)
-        t.start()
-
-    cached["cache_age_seconds"] = round(cache_age, 1)
-    return cached
-
-
-def _build_system_metrics() -> dict:
-    """Build system resource metrics and per-session process attribution."""
-    result: dict = {"system": {}, "sessions": []}
-
-    # ── Collect shell PIDs up-front so we can prime CPU before sleeping ───────
-    shell_pids: dict = {}
-    try:
-        tp = subprocess.run(
-            ["tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if tp.returncode == 0:
-            for line in tp.stdout.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[1].isdigit():
-                    tmux_name = parts[0]
-                    sess_name = tmux_name[len("amux-"):] if tmux_name.startswith("amux-") else tmux_name
-                    shell_pids.setdefault(sess_name, int(parts[1]))
-    except Exception:
-        pass
-
-    # ── Prime per-process CPU + system CPU, then sleep once for all ──────────
-    all_procs: dict = {}
-    _has_psutil = False
-    try:
-        import psutil as _psutil  # type: ignore
-        _has_psutil = True
-        # Prime system-level counter
-        _psutil.cpu_percent()
-        # Prime per-process counters (must happen before the shared sleep)
-        for sname, pid in shell_pids.items():
-            try:
-                proc = _psutil.Process(pid)
-                procs = [proc] + proc.children(recursive=True)
-                alive = [p for p in procs if p.is_running()]
-                for p in alive:
-                    try:
-                        p.cpu_percent(interval=None)  # prime baseline
-                    except Exception:
-                        pass
-                all_procs[sname] = alive
-            except Exception:
-                pass
-        # One shared sleep — covers both system and per-process readings
-        time.sleep(0.5)
-    except ImportError:
-        pass
-
-    # ── System-level metrics ──────────────────────────────────────────────────
-    try:
-        import psutil as _psutil  # type: ignore
-        # Read CPU after the sleep (baseline was primed above)
-        cpu_pct = _psutil.cpu_percent()
-        cpu_per = _psutil.cpu_percent(percpu=True)
-        mem = _psutil.virtual_memory()
-        swap = _psutil.swap_memory()
-        disk = _psutil.disk_usage("/")
-        try:
-            load: list = [round(x, 2) for x in os.getloadavg()]
-        except AttributeError:
-            load = []
-        result["system"] = {
-            "cpu_percent": cpu_pct,
-            "cpu_count": _psutil.cpu_count(logical=True),
-            "cpu_per_core": [round(x, 1) for x in cpu_per],
-            "ram_used_mb": round(mem.used / 1_048_576, 1),
-            "ram_total_mb": round(mem.total / 1_048_576, 1),
-            "ram_percent": round(mem.percent, 1),
-            "swap_used_mb": round(swap.used / 1_048_576, 1),
-            "swap_total_mb": round(swap.total / 1_048_576, 1),
-            "disk_used_gb": round(disk.used / 1_073_741_824, 1),
-            "disk_total_gb": round(disk.total / 1_073_741_824, 1),
-            "disk_percent": round(disk.percent, 1),
-            "load_avg": load,
-            "uptime_seconds": int(time.time() - _psutil.boot_time()),
-            "hostname": socket.gethostname(),
-            "psutil": True,
-        }
-    except Exception:
-        # Graceful fallback — subprocess-based (macOS/Linux)
-        sys_info: dict = {"hostname": socket.gethostname(), "psutil": False}
-        try:
-            sys_info["load_avg"] = [round(x, 2) for x in os.getloadavg()]
-        except AttributeError:
-            sys_info["load_avg"] = []
-        try:
-            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3)
-            sc = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
-            if vm.returncode == 0 and sc.returncode == 0:
-                total_bytes = int(sc.stdout.strip())
-                page_size = 16384
-                stats: dict = {}
-                for line in vm.stdout.splitlines():
-                    m = re.match(r"^Pages (.+):\s+(\d+)", line)
-                    if m:
-                        stats[m.group(1)] = int(m.group(2)) * page_size
-                free = stats.get("free", 0) + stats.get("speculative", 0)
-                used = total_bytes - free
-                sys_info.update({
-                    "ram_total_mb": round(total_bytes / 1_048_576, 1),
-                    "ram_used_mb": round(used / 1_048_576, 1),
-                    "ram_percent": round(used / total_bytes * 100, 1) if total_bytes else 0,
-                })
-        except Exception:
-            pass
-        try:
-            df = subprocess.run(["df", "-k", "/"], capture_output=True, text=True, timeout=3)
-            if df.returncode == 0:
-                parts = df.stdout.splitlines()[-1].split()
-                if len(parts) >= 3:
-                    tk, uk = int(parts[1]), int(parts[2])
-                    sys_info.update({
-                        "disk_total_gb": round(tk / 1_048_576, 1),
-                        "disk_used_gb": round(uk / 1_048_576, 1),
-                        "disk_percent": round(uk / tk * 100, 1) if tk else 0,
-                    })
-        except Exception:
-            pass
-        result["system"] = sys_info
-
-    # ── Per-session attribution ───────────────────────────────────────────────
-    try:
-        tok_data = get_daily_token_stats()
-        tokens_by_name = {s["name"]: s for s in tok_data.get("sessions", [])}
-    except Exception:
-        tokens_by_name = {}
-
-    # Build session data list
-    if CC_SESSIONS.exists():
-        for env_file in sorted(CC_SESSIONS.glob("*.env")):
-            name = env_file.stem
-            s_data: dict = {
-                "name": name,
-                "pids": [],
-                "cpu_percent": 0.0,
-                "rss_mb": 0.0,
-                "memory_file_kb": 0.0,
-                "tokens_today": 0,
-                "token_input": 0,
-                "token_output": 0,
-                "last_active": None,
-                "active": name in shell_pids,
-            }
-            mem_file = CC_MEMORY / f"{name}.md"
-            if mem_file.exists():
-                s_data["memory_file_kb"] = round(mem_file.stat().st_size / 1024, 1)
-            tok = tokens_by_name.get(name, {})
-            s_data["tokens_today"] = tok.get("total", 0)
-            s_data["token_input"] = tok.get("input", 0)
-            s_data["token_output"] = tok.get("output", 0)
-            s_data["last_active"] = tok.get("last_active")
-            if _has_psutil and name in all_procs:
-                import psutil as _psutil  # type: ignore
-                total_rss = 0
-                total_cpu = 0.0
-                pids = []
-                for p in all_procs[name]:
-                    try:
-                        total_rss += p.memory_info().rss
-                        total_cpu += p.cpu_percent(interval=None)
-                        pids.append(p.pid)
-                    except Exception:
-                        pass
-                s_data["pids"] = pids
-                s_data["rss_mb"] = round(total_rss / 1_048_576, 1)
-                s_data["cpu_percent"] = round(total_cpu, 1)
-            elif name in shell_pids:
-                # psutil unavailable — fallback to ps for the shell process only
-                try:
-                    ps_out = subprocess.run(
-                        ["ps", "-o", "pid=,rss=,pcpu=", "-p", str(shell_pids[name])],
-                        capture_output=True, text=True, timeout=3,
-                    )
-                    for line in ps_out.stdout.splitlines():
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            s_data["pids"].append(int(parts[0]))
-                            s_data["rss_mb"] += round(int(parts[1]) / 1024, 1)
-                            s_data["cpu_percent"] += float(parts[2])
-                except Exception:
-                    pass
-            result["sessions"].append(s_data)
-
-    return result
 
 
 def _detect_claude_status(raw_output: str) -> str:
@@ -3217,12 +1939,10 @@ def list_sessions() -> list:
     # Token cache is refreshed by background job (_refresh_token_cache via scheduler)
     # Batch-load "doing" board tasks per session for task_name display
     try:
-        _doing_tasks = {
-            row["session"]: row["title"]
-            for row in get_db().execute(
-                "SELECT session, title FROM issues WHERE status='doing' AND deleted IS NULL AND session IS NOT NULL"
-            ).fetchall()
-        }
+        _doing_tasks = {}
+        for t in _parse_kanban().get("doing", []):
+            for sess in t.get("sessions", []):
+                _doing_tasks[sess] = t["title"]
     except Exception:
         _doing_tasks = {}
     for f in env_files:
@@ -3281,15 +2001,6 @@ def list_sessions() -> list:
         active_model = detect_active_model(raw_dir)
         # Parse task time from spinner line
         task_time = _parse_task_time(raw) if raw else ""
-        # Token count from JSONL cache (refreshed once above the loop).
-        # Prefer per-conversation lookup (avoids sharing counts across sessions
-        # that share the same CC_DIR, common in cloud where all sessions run in /root/).
-        proj_key = resolved_dir.replace("/", "-") if resolved_dir else ""
-        conv_id = meta.get("cc_conversation_id", "")
-        if conv_id and proj_key:
-            tokens = _token_cache["data"].get((proj_key, conv_id), 0)
-        else:
-            tokens = _token_cache["data"].get(proj_key, 0)
         sessions.append({
             "name": name,
             "dir": resolved_dir,
@@ -3309,7 +2020,6 @@ def list_sessions() -> list:
             "session_created": session_created,
             "task_time": task_time,
             "task_name": _doing_tasks.get(name) or meta.get("last_send_text", "") or cfg.get("CC_DESC", "") or "",
-            "tokens": tokens,
             "branch": cfg.get("CC_BRANCH", ""),
             "mcp": cfg.get("CC_MCP", ""),
         })
@@ -4217,15 +2927,6 @@ def get_lan_ip() -> str:
 
 
 # ═══════════════════════════════════════════
-# EMAIL → CALENDAR SYNC (macOS Mail.app + Calendar.app via AppleScript)
-# No OAuth required — uses the accounts already signed in to Mail.app.
-# ═══════════════════════════════════════════
-
-_EMAIL_SYNC_INTERVAL = int(os.environ.get("AMUX_EMAIL_SYNC_INTERVAL", "900"))  # 15 min
-_EMAIL_LOOKBACK_DAYS = int(os.environ.get("AMUX_EMAIL_LOOKBACK_DAYS",  "60"))
-_EMAIL_CALENDAR_NAME = os.environ.get("AMUX_CALENDAR_NAME", "")  # empty = first writable calendar
-_email_sync_lock     = threading.Lock()
-
 # ═══════════════════════════════════════════
 # UNIFIED JOB SCHEDULER
 # All internal recurring jobs register here. _scheduler_loop() drives them
@@ -4249,428 +2950,7 @@ def schedule_job(func, interval: float, *, name: str | None = None, initial_dela
     })
 
 
-def _email_last_synced() -> int:
-    """Return unix timestamp of last successful email sync (0 = never)."""
-    row = get_db().execute(
-        "SELECT value FROM prefs WHERE key='email_last_synced'"
-    ).fetchone()
-    return int(row["value"]) if row else 0
 
-
-def _email_set_synced(ts: int) -> None:
-    get_db().execute(
-        "INSERT OR REPLACE INTO prefs (key, value) VALUES ('email_last_synced', ?)",
-        (str(ts),),
-    )
-    get_db().commit()
-
-
-def _mail_fetch_messages(lookback_seconds: int) -> list:
-    """
-    Read event-candidate emails from Mail.app inboxes via AppleScript.
-    lookback_seconds: how far back to scan (small = fast; first run uses 7 days).
-    Messages are newest-first, so we exit the loop as soon as we hit the cutoff.
-    Only fetches message body for keyword-matching emails.
-    """
-    # Convert seconds to fractional days for AppleScript
-    lookback_days_frac = max(lookback_seconds / 86400, 0.1)
-    # Cap max messages per inbox to keep things fast
-    max_msgs = 200 if lookback_days_frac > 3 else 80
-
-    script = f"""
-set NL to ASCII character 10
-set output to ""
-set cutoff to (current date) - ({lookback_days_frac} * days)
-tell application "Mail"
-    repeat with acct in accounts
-        set acctName to name of acct
-        try
-            repeat with mb in mailboxes of acct
-                if name of mb is "INBOX" then
-                    -- Use indexed access to avoid loading all 21k+ message refs
-                    try
-                        set recentMsgs to messages 1 through {max_msgs} of mb
-                    on error
-                        set recentMsgs to messages of mb
-                    end try
-                    repeat with msg in recentMsgs
-                        try
-                            if date received of msg < cutoff then exit repeat
-                        end try
-                        try
-                            set subj to subject of msg
-                            set sndr to sender of msg
-                            if (subj contains "ticket" or subj contains "confirmation" or subj contains "reservation" or subj contains "booking" or subj contains "receipt" or subj contains "invitation" or subj contains "event reminder" or subj contains "your tickets" or subj contains "order confirm" or subj contains "seating" or sndr contains "ticketmaster" or sndr contains "eventbrite" or sndr contains "axs.com" or sndr contains "dice.fm" or sndr contains "livenation" or sndr contains "stubhub" or sndr contains "songkick" or sndr contains "bandsintown" or sndr contains "etix" or sndr contains "tixr" or sndr contains "seetickets") then
-                                set rcvd to date received of msg as string
-                                set msgId to message id of msg
-                                set msgBody to content of msg
-                                if length of msgBody > 5000 then set msgBody to text 1 thru 5000 of msgBody
-                                set output to output & "MSG_START" & NL & acctName & NL & sndr & NL & rcvd & NL & subj & NL & msgId & NL & msgBody & "MSG_END" & NL
-                            end if
-                        end try
-                    end repeat
-                end if
-            end repeat
-        end try
-    end repeat
-end tell
-return output
-"""
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=120,
-        )
-        if result.returncode != 0:
-            slog(f"[email] AppleScript error: {result.stderr[:300]}")
-            return []
-        messages = []
-        for block in result.stdout.split("MSG_START\n"):
-            if "MSG_END" not in block:
-                continue
-            content = block[: block.rfind("MSG_END")].strip()
-            lines = content.split("\n", 5)
-            if len(lines) < 5:
-                continue
-            messages.append({
-                "account": lines[0],
-                "sender":  lines[1],
-                "date":    lines[2],
-                "subject": lines[3],
-                "msg_id":  lines[4],
-                "body":    lines[5] if len(lines) > 5 else "",
-            })
-        slog(f"[email] Mail.app: {len(messages)} candidates (lookback {lookback_days_frac:.1f}d)")
-        return messages
-    except subprocess.TimeoutExpired:
-        slog("[email] Mail.app AppleScript timed out (>120s)")
-        return None  # None = timeout/failure; [] = success with no matches
-    except Exception as e:
-        slog(f"[email] mail fetch error: {e}")
-        return None
-
-
-def _ai_extract_event(subject: str, sender: str, date_str: str, body: str) -> dict | None:
-    """Use Claude Haiku to extract event details from an email. Returns dict or None."""
-    try:
-        import anthropic
-        client = anthropic.Anthropic()
-        prompt = f"""Analyze this email and determine if it is a confirmation or reminder about a real-world event the recipient will attend (concert, show, sports game, conference, workshop, class, appointment, etc).
-
-Email subject: {subject}
-From: {sender}
-Date received: {date_str}
-Body:
-{body[:3000]}
-
-Respond with JSON only (no markdown fences):
-If this IS an event the recipient will attend:
-{{"is_event": true, "title": "Event name", "start": "YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD", "end": "YYYY-MM-DDTHH:MM:SS or null", "location": "Venue name and/or address or null", "description": "Short summary with key info (ticket #, seat, etc)", "confidence": 0.0-1.0}}
-
-If NOT an event email: {{"is_event": false}}"""
-        msg = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=400,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = msg.content[0].text.strip()
-        if text.startswith("```"):
-            text = "\n".join(text.split("\n")[1:]).rstrip("`").strip()
-        # Strip trailing content after JSON object in case model adds explanation
-        brace = text.rfind("}")
-        if brace != -1:
-            text = text[:brace + 1]
-        result = json.loads(text)
-        if result.get("is_event") and float(result.get("confidence", 0)) >= 0.65:
-            return result
-        return None
-    except Exception as e:
-        slog(f"[email] AI extract error: {e}")
-        return None
-
-
-def _cal_create_event(event: dict) -> bool:
-    """Create a Calendar.app event via AppleScript. Returns True on success."""
-    from datetime import datetime, timedelta
-    title       = (event.get("title") or "Event").replace("\\", "").replace('"', "'")
-    location    = (event.get("location") or "").replace("\\", "").replace('"', "'")
-    description = (event.get("description") or "").replace("\\", "").replace('"', "'")[:500]
-    start_str   = event.get("start")
-    if not start_str:
-        return False
-    try:
-        if "T" in str(start_str):
-            start_dt = datetime.fromisoformat(start_str)
-        else:
-            start_dt = datetime.strptime(str(start_str)[:10], "%Y-%m-%d").replace(hour=0, minute=0)
-    except Exception:
-        return False
-    end_str = event.get("end")
-    try:
-        if end_str and "T" in str(end_str):
-            end_dt = datetime.fromisoformat(end_str)
-        elif end_str:
-            end_dt = datetime.strptime(str(end_str)[:10], "%Y-%m-%d").replace(hour=23, minute=59)
-        else:
-            end_dt = start_dt + timedelta(hours=2) if "T" in str(start_str) else start_dt.replace(hour=23, minute=59)
-    except Exception:
-        end_dt = start_dt + timedelta(hours=2)
-    all_day = "T" not in str(start_str)
-    if _EMAIL_CALENDAR_NAME:
-        cal_selector = f'first calendar whose name is "{_EMAIL_CALENDAR_NAME}"'
-    else:
-        cal_selector = "first calendar whose writable is true"
-    allday_prop = ", allday event:true" if all_day else ""
-    script = f"""
-tell application "Calendar"
-    set targetCal to {cal_selector}
-    set startD to current date
-    set year of startD to {start_dt.year}
-    set month of startD to {start_dt.month}
-    set day of startD to {start_dt.day}
-    set hours of startD to {start_dt.hour}
-    set minutes of startD to {start_dt.minute}
-    set seconds of startD to 0
-    set endD to current date
-    set year of endD to {end_dt.year}
-    set month of endD to {end_dt.month}
-    set day of endD to {end_dt.day}
-    set hours of endD to {end_dt.hour}
-    set minutes of endD to {end_dt.minute}
-    set seconds of endD to 0
-    tell targetCal
-        make new event with properties {{summary:"{title}", start date:startD, end date:endD, location:"{location}", description:"{description}"{allday_prop}}}
-    end tell
-end tell
-return "ok"
-"""
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode == 0 and "ok" in result.stdout:
-            return True
-        slog(f"[email] Calendar.app error: {result.stderr[:300]}")
-        return False
-    except Exception as e:
-        slog(f"[email] cal create error: {e}")
-        return False
-
-
-def _email_sync() -> None:
-    """Read Mail.app → AI extract → Calendar.app. No accounts to manage."""
-    db = get_db()
-    last_ts = _email_last_synced()
-    now_ts  = int(time.time())
-    if last_ts == 0:
-        lookback_seconds = 7 * 86400  # first run: 7 days
-    else:
-        elapsed = now_ts - last_ts
-        lookback_seconds = elapsed + 300  # add 5 min buffer to avoid gaps
-    slog(f"[email] syncing lookback={lookback_seconds//60}min")
-    messages = _mail_fetch_messages(lookback_seconds)
-    if messages is None:
-        return  # timed out — don't update last_synced so next run retries with same window
-    for msg in messages:
-        # Use message-id as dedup key; fall back to subject+date hash
-        msg_id = msg["msg_id"] or f"{msg['subject']}|{msg['date']}"
-        existing = db.execute(
-            "SELECT id, status FROM email_events WHERE gmail_message_id=?", (msg_id,)
-        ).fetchone()
-        if existing and existing["status"] in ("synced", "dismissed", "not_event"):
-            continue
-        if existing:
-            continue  # pending — don't re-extract
-        event_data = _ai_extract_event(msg["subject"], msg["sender"], msg["date"], msg["body"])
-        now   = int(time.time())
-        ev_id = str(uuid.uuid4())
-        if event_data:
-            db.execute(
-                "INSERT OR IGNORE INTO email_events "
-                "(id, account_id, gmail_message_id, email_subject, email_from, email_date, "
-                "event_title, event_start, event_end, event_location, event_description, "
-                "status, raw_extract, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (ev_id, msg["account"], msg_id, msg["subject"], msg["sender"], msg["date"],
-                 event_data.get("title"), event_data.get("start"), event_data.get("end"),
-                 event_data.get("location"), event_data.get("description"),
-                 "pending", json.dumps(event_data), now),
-            )
-            db.commit()
-            slog(f"[email] detected: {event_data.get('title')}")
-            if _cal_create_event(event_data):
-                db.execute(
-                    "UPDATE email_events SET status='synced', calendar_event_id='applescript' WHERE id=?",
-                    (ev_id,),
-                )
-                db.commit()
-                slog(f"[email] \u2192 Calendar.app: {event_data.get('title')}")
-        else:
-            db.execute(
-                "INSERT OR IGNORE INTO email_events "
-                "(id, account_id, gmail_message_id, email_subject, email_from, email_date, "
-                "status, created) VALUES (?,?,?,?,?,?,?,?)",
-                (ev_id, msg["account"], msg_id, msg["subject"], msg["sender"], msg["date"],
-                 "not_event", now),
-            )
-            db.commit()
-    _email_set_synced(now_ts)
-
-
-def _email_sync_job() -> None:
-    """Scheduled job: sync Mail.app → Calendar.app (called by _scheduler_loop)."""
-    try:
-        with _email_sync_lock:
-            _email_sync()
-    except Exception as e:
-        slog(f"[email] sync error: {e}")
-
-
-RELEASE_NOTES_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#0a0a0c">
-<title>amux — Release Notes</title>
-<meta name="description" content="amux release notes and changelog. Every commit, every feature, every fix.">
-<meta property="og:title" content="amux Release Notes">
-<meta property="og:description" content="Changelog for amux — the Claude session manager. Features, fixes, and everything in between.">
-<link rel="canonical" href="/release-notes">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&display=swap" rel="stylesheet">
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-:root{--bg:#0a0a0c;--card:#111114;--border:#2a2a30;--text:#e8e8ec;--dim:#8888a0;--muted:#55556a;--green:#4ade80;--mono:'JetBrains Mono','SF Mono',Consolas,monospace}
-body{font-family:'DM Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;line-height:1.5;-webkit-font-smoothing:antialiased}
-body::before{content:'';position:fixed;inset:0;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(255,255,255,0.008) 2px,rgba(255,255,255,0.008) 4px);pointer-events:none;z-index:9999}
-a{color:var(--green);text-decoration:none}
-a:hover{opacity:0.8}
-.rn-header{padding:40px 24px 32px;border-bottom:1px solid var(--border);max-width:860px;margin:0 auto}
-.rn-logo{display:flex;align-items:center;gap:10px;margin-bottom:24px}
-.rn-logo-mark{width:32px;height:32px;background:var(--green);border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:0.9rem;color:var(--bg);font-family:var(--mono)}
-.rn-logo-name{font-size:1.1rem;font-weight:700;color:var(--green);font-family:var(--mono);letter-spacing:-0.03em}
-.rn-logo-sep{color:var(--muted);margin:0 4px;font-family:var(--mono)}
-.rn-logo-sub{font-size:1.1rem;color:var(--dim);font-family:var(--mono)}
-h1.rn-title{font-size:2rem;font-weight:700;margin-bottom:8px;font-family:var(--mono);letter-spacing:-0.04em}
-.rn-subtitle{color:var(--dim);font-size:1rem}
-.rn-content{max-width:860px;margin:0 auto;padding:0 24px 80px}
-.rn-entry{border-bottom:1px solid var(--border);padding:40px 0}
-.rn-entry:last-child{border-bottom:none}
-.rn-entry-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-.rn-date{font-size:0.8rem;color:var(--dim);font-family:var(--mono)}
-.rn-badge{font-size:0.72rem;padding:2px 8px;border-radius:12px;font-weight:600;letter-spacing:0.02em;font-family:var(--mono)}
-.rn-badge-feat{background:rgba(74,222,128,0.15);color:#4ade80;border:1px solid rgba(74,222,128,0.3)}
-.rn-badge-fix{background:rgba(251,191,36,0.12);color:#fbbf24;border:1px solid rgba(251,191,36,0.3)}
-.rn-badge-chore{background:rgba(136,136,160,0.15);color:var(--dim);border:1px solid rgba(136,136,160,0.25)}
-.rn-tag{font-size:0.72rem;padding:2px 8px;border-radius:12px;background:rgba(74,222,128,0.1);color:#4ade80;border:1px solid rgba(74,222,128,0.2);font-family:var(--mono)}
-.rn-commit{font-family:var(--mono);font-size:0.78rem;color:var(--dim);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:2px 8px}
-.rn-commit:hover{color:var(--green);border-color:var(--green)}
-.rn-entry-title{font-size:1.25rem;font-weight:600;margin-bottom:10px;color:var(--text);font-family:var(--mono);letter-spacing:-0.02em}
-.rn-entry-desc{color:var(--dim);font-size:0.9rem;line-height:1.7;margin-bottom:20px;max-width:680px}
-.rn-video-wrap{border-radius:10px;overflow:hidden;background:var(--card);border:1px solid var(--border);margin-top:4px;aspect-ratio:16/9;max-width:680px;position:relative}
-.rn-video-wrap video{width:100%;height:100%;display:block;object-fit:contain;background:var(--bg)}
-.rn-video-placeholder{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:0.85rem;aspect-ratio:16/9;max-width:680px;background:var(--card);border:1px solid var(--border);border-radius:10px}
-.rn-video-placeholder svg{opacity:0.4}
-.rn-load-more{display:flex;justify-content:center;padding:32px 0}
-.rn-load-btn{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px 24px;font-size:0.9rem;cursor:pointer;transition:border-color 0.15s;font-family:var(--mono)}
-.rn-load-btn:hover{border-color:var(--green);color:var(--green)}
-.rn-spinner{display:flex;justify-content:center;padding:40px;color:var(--muted);font-size:0.85rem}
-.rn-empty{text-align:center;padding:80px 24px;color:var(--muted)}
-.rn-sentinel{height:1px}
-@media(max-width:600px){
-  .rn-header{padding:24px 16px 20px}
-  h1.rn-title{font-size:1.5rem}
-  .rn-content{padding:0 16px 60px}
-  .rn-entry{padding:28px 0}
-  .rn-entry-title{font-size:1.1rem}
-}
-</style>
-</head>
-<body>
-<header class="rn-header">
-  <div class="rn-logo">
-    <div class="rn-logo-mark">a</div>
-    <a href="/" class="rn-logo-name">amux</a>
-    <span class="rn-logo-sep">/</span>
-    <span class="rn-logo-sub">release notes</span>
-  </div>
-  <h1 class="rn-title">Release Notes</h1>
-  <p class="rn-subtitle">Every commit. Every feature. Every fix.</p>
-</header>
-<div class="rn-content">
-  <div id="rn-list"></div>
-  <div class="rn-sentinel" id="rn-sentinel"></div>
-  <div class="rn-spinner" id="rn-spinner" style="display:none">Loading&hellip;</div>
-</div>
-<script>
-const GH_RAW = 'https://raw.githubusercontent.com/mixpeek/amux/main/docs/release-notes/videos/';
-const GH_COMMIT = 'https://github.com/mixpeek/amux/commit/';
-let page = 0, loading = false, done = false;
-
-function typeBadge(type) {
-  const cls = type === 'feat' ? 'feat' : type === 'fix' ? 'fix' : 'chore';
-  return `<span class="rn-badge rn-badge-${cls}">${type}</span>`;
-}
-
-function renderEntry(n) {
-  const tags = (n.tags||[]).map(t => `<span class="rn-tag">${t}</span>`).join('');
-  const video = n.video
-    ? `<div class="rn-video-wrap"><video controls preload="none" poster="">
-        <source src="${GH_RAW}${n.video}" type="video/mp4">
-       </video></div>`
-    : `<div class="rn-video-placeholder">
-        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-        <span>Video coming soon</span>
-       </div>`;
-  return `<article class="rn-entry" data-hash="${n.hash}">
-    <div class="rn-entry-meta">
-      <span class="rn-date">${n.date}</span>
-      ${typeBadge(n.type)}
-      ${tags}
-      <a class="rn-commit" href="${GH_COMMIT}${n.hash}" target="_blank" rel="noopener">${n.short}</a>
-    </div>
-    <h2 class="rn-entry-title">${n.title}</h2>
-    <p class="rn-entry-desc">${n.description}</p>
-    ${video}
-  </article>`;
-}
-
-async function loadMore() {
-  if (loading || done) return;
-  loading = true;
-  document.getElementById('rn-spinner').style.display = 'flex';
-  page++;
-  try {
-    const r = await fetch('/api/release-notes?page=' + page + '&per_page=5');
-    const d = await r.json();
-    const list = document.getElementById('rn-list');
-    d.notes.forEach(n => list.insertAdjacentHTML('beforeend', renderEntry(n)));
-    if (!d.has_more) {
-      done = true;
-      document.getElementById('rn-sentinel').remove();
-      if (!d.notes.length && page === 1) {
-        list.innerHTML = '<div class="rn-empty">No release notes yet.</div>';
-      }
-    }
-  } catch(e) { console.error(e); }
-  loading = false;
-  document.getElementById('rn-spinner').style.display = 'none';
-}
-
-// IntersectionObserver for lazy loading
-const sentinel = document.getElementById('rn-sentinel');
-const obs = new IntersectionObserver(entries => {
-  if (entries[0].isIntersecting) loadMore();
-}, { rootMargin: '200px' });
-obs.observe(sentinel);
-
-// Load first batch immediately
-loadMore();
-</script>
-</body>
-</html>"""
 
 # ═══════════════════════════════════════════
 # HTML DASHBOARD
@@ -19629,159 +17909,6 @@ async function _emailDismiss(id) {
 </html>"""
 
 
-# ═══════════════════════════════════════════
-# PWA ASSETS
-# ═══════════════════════════════════════════
-
-PWA_MANIFEST = json.dumps({
-    "name": "amux — Claude Code Multiplexer",
-    "short_name": "amux",
-    "id": "/",
-    "start_url": "/",
-    "display": "standalone",
-    "background_color": "#0d1117",
-    "theme_color": "#0d1117",
-    "icons": [
-        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
-        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
-        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
-        {"src": "/icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
-    ],
-})
-
-# Robust service worker: cache-first with localStorage fallback for multi-day offline
-SERVICE_WORKER = r"""
-const CACHE = 'amux-v0.6.5';
-const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon.png', '/icon-192.png', '/icon-512.png'];
-
-// Install: pre-cache entire app shell
-self.addEventListener('install', e => {
-  e.waitUntil(
-    caches.open(CACHE).then(c => c.addAll(SHELL_URLS))
-  );
-  self.skipWaiting();
-});
-
-// Activate: clean old caches, take control immediately
-self.addEventListener('activate', e => {
-  e.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener('message', e => {
-  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
-  // Client can push HTML into SW for localStorage-backed fallback
-  if (e.data && e.data.type === 'CACHE_HTML') {
-    caches.open(CACHE).then(cache => {
-      const resp = new Response(e.data.html, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' }
-      });
-      cache.put('/', resp);
-    });
-  }
-});
-
-self.addEventListener('fetch', e => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== 'GET') return;
-  // Only handle http/https (skip chrome-extension:// etc.)
-  if (!url.protocol.startsWith('http')) return;
-
-  // API requests: network only (app JS handles offline queue)
-  if (url.pathname.startsWith('/api/')) return;
-
-  // Main HTML (SPA): network-first, always cache as canonical '/' key
-  // Hash fragments (#path=...) are client-side only — SW sees bare '/' regardless
-  if (url.pathname === '/') {
-    const canonical = new Request('/', { headers: { 'Accept': 'text/html' } });
-    e.respondWith(
-      fetch(canonical).then(response => {
-        const clone = response.clone();
-        if (response.ok) caches.open(CACHE).then(c => c.put(canonical, clone));
-        return response;
-      }).catch(() =>
-        caches.open(CACHE).then(c => c.match(canonical)).then(cached =>
-          cached || new Response('Offline — please reload when connected', {
-            status: 503, headers: { 'Content-Type': 'text/plain' }
-          })
-        )
-      )
-    );
-    return;
-  }
-
-  // Static assets (icons, manifest): cache-first, refresh in background
-  e.respondWith(
-    caches.open(CACHE).then(cache =>
-      cache.match(e.request).then(cached => {
-        const networkUpdate = fetch(e.request).then(response => {
-          if (response.ok) cache.put(e.request, response.clone());
-          return response;
-        }).catch(() => null);
-
-        if (cached) return cached;
-        return networkUpdate.then(r => r || new Response('Offline — please reload when connected', {
-          status: 503, headers: { 'Content-Type': 'text/plain' }
-        }));
-      })
-    )
-  );
-});
-
-// Background Sync — replay offline queue when connectivity returns
-self.addEventListener('sync', e => {
-  if (e.tag !== 'replay-queue') return;
-  e.waitUntil((async () => {
-    // Open IndexedDB directly (SW can't access localStorage)
-    const db = await new Promise((resolve, reject) => {
-      const req = indexedDB.open('amux', 1);
-      req.onupgradeneeded = () => {
-        const d = req.result;
-        if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    const tx = db.transaction('kv', 'readonly');
-    const queue = await new Promise((resolve, reject) => {
-      const r = tx.objectStore('kv').get('offline_queue');
-      r.onsuccess = () => resolve(r.result || []);
-      r.onerror = () => reject(r.error);
-    });
-    if (!queue.length) return;
-
-    const failures = [];
-    let replayed = 0;
-    for (const item of queue) {
-      try {
-        const r = await fetch(item.url, item.options);
-        if (r.status >= 500) {
-          failures.push(item);  // retry later
-        } else {
-          replayed++;  // 2xx/3xx/4xx — done (4xx = stale, drop)
-        }
-      } catch(e) {
-        failures.push(item);  // network error — retry later
-      }
-    }
-
-    // Write remaining failures back to IDB
-    const tx2 = db.transaction('kv', 'readwrite');
-    tx2.objectStore('kv').put(failures, 'offline_queue');
-    await new Promise((resolve, reject) => {
-      tx2.oncomplete = resolve;
-      tx2.onerror = () => reject(tx2.error);
-    });
-
-    // Notify all clients
-    const clients = await self.clients.matchAll();
-    clients.forEach(c => c.postMessage({ type: 'SYNC_COMPLETE', replayed, remaining: failures.length }));
-  })());
-});
-""".strip()
 
 
 
@@ -20012,41 +18139,7 @@ class CCHandler(BaseHTTPRequestHandler):
 
         # GET /
         if method == "GET" and path == "/":
-            import json as _json
-            page = DASHBOARD_HTML.replace(
-                "</head>",
-                f'<script>window._AMUX_S3_ICAL_URL={_json.dumps(_S3_CAL_URL)};</script></head>',
-                1,
-            )
-            return self._html(page)
-
-        # GET /release-notes — standalone SEO-indexable release notes page
-        if method == "GET" and path == "/release-notes":
-            return self._html(RELEASE_NOTES_HTML)
-
-        # GET /api/release-notes — paginated JSON from docs/release-notes/notes.json
-        if method == "GET" and path.startswith("/api/release-notes"):
-            qs = {}
-            if "?" in path:
-                import urllib.parse as _up
-                qs = dict(_up.parse_qsl(path.split("?", 1)[1]))
-            page = int(qs.get("page", "1"))
-            per_page = int(qs.get("per_page", "6"))
-            notes_file = Path(__file__).parent / "docs" / "release-notes" / "notes.json"
-            if notes_file.exists():
-                all_notes = json.loads(notes_file.read_text())
-            else:
-                all_notes = []
-            total = len(all_notes)
-            start = (page - 1) * per_page
-            end = start + per_page
-            return self._json({
-                "notes": all_notes[start:end],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-                "has_more": end < total
-            })
+            return self._html(DASHBOARD_HTML)
 
         # GET /clear — unregister SW + wipe caches, then redirect to /
         if method == "GET" and path == "/clear":
@@ -20078,10 +18171,6 @@ class CCHandler(BaseHTTPRequestHandler):
             return
 
         # PWA assets
-        if method == "GET" and path == "/manifest.json":
-            return self._raw(PWA_MANIFEST.encode(), "application/manifest+json", cache=True)
-        if method == "GET" and path == "/sw.js":
-            return self._raw(SERVICE_WORKER.encode(), "application/javascript")
         if method == "GET" and path in ("/icon.svg", "/icon.png", "/icon-192.png", "/icon-512.png"):
             icon_path = Path(__file__).resolve().parent / path.lstrip("/")
             if icon_path.exists():
@@ -20137,301 +18226,31 @@ class CCHandler(BaseHTTPRequestHandler):
                             _write_claude_memory(sname, wd)
                 return self._json({"ok": True})
 
-        # Map API (/api/map)
-        if path == "/api/map":
-            if method == "GET":
-                data = {"pins": [], "tags": [], "settings": {}}
-                if CC_MAP.exists():
-                    try: data = json.loads(CC_MAP.read_text())
-                    except Exception: pass
-                data.setdefault("settings", {})["googleMapsKey"] = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-                return self._json(data)
-            if method == "POST":
-                body = self._read_body()
-                CC_MAP.write_text(json.dumps(body))
-                return self._json({"ok": True})
-
-        # Map place search proxy (/api/map/search)
-        if path == "/api/map/search" and method == "GET":
-            import urllib.request as _urq, ssl as _ssl
-            from urllib.parse import quote as _uq
-            _ctx = _ssl.create_default_context()
-            try: _ctx.load_verify_locations(_ssl.get_default_verify_paths().cafile or "")
-            except Exception: pass
-            try: import certifi as _cf; _ctx = _ssl.create_default_context(cafile=_cf.where())
-            except Exception: _ctx.check_hostname = False; _ctx.verify_mode = _ssl.CERT_NONE
-            q = qs.get("q", [""])[0].strip()
-            if not q:
-                return self._json([])
-            gkey = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-            if gkey:
-                try:
-                    lat = qs.get("lat", [""])[0]
-                    lon = qs.get("lon", [""])[0]
-                    payload = {"textQuery": q, "languageCode": "en", "maxResultCount": 6}
-                    if lat and lon:
-                        try:
-                            payload["locationBias"] = {"circle": {
-                                "center": {"latitude": float(lat), "longitude": float(lon)},
-                                "radius": 50000.0
-                            }}
-                        except ValueError:
-                            pass
-                    body = json.dumps(payload).encode()
-                    req = _urq.Request(
-                        "https://places.googleapis.com/v1/places:searchText",
-                        data=body,
-                        headers={
-                            "Content-Type": "application/json",
-                            "X-Goog-Api-Key": gkey,
-                            "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.location,places.types"
-                        }
-                    )
-                    with _urq.urlopen(req, timeout=5, context=_ctx) as resp:
-                        data = json.loads(resp.read())
-                    results = []
-                    for p in data.get("places", []):
-                        loc = p.get("location", {})
-                        name = p.get("displayName", {}).get("text", "")
-                        addr = p.get("formattedAddress", "")
-                        types = p.get("types", [])
-                        results.append({
-                            "name": name,
-                            "display_name": addr,
-                            "lat": str(loc.get("latitude", 0)),
-                            "lon": str(loc.get("longitude", 0)),
-                            "type": types[0] if types else "",
-                            "source": "google"
-                        })
-                    return self._json(results)
-                except Exception:
-                    pass  # fall through to Nominatim
-            # Nominatim fallback
-            try:
-                nom_url = ("https://nominatim.openstreetmap.org/search?q=" +
-                           _uq(q) + "&format=json&limit=6&addressdetails=1")
-                req = _urq.Request(nom_url, headers={"Accept-Language": "en", "User-Agent": "amux/1.0"})
-                with _urq.urlopen(req, timeout=5, context=_ctx) as resp:
-                    data = json.loads(resp.read())
-                results = []
-                for r in data:
-                    name = r.get("name") or r.get("display_name", "").split(",")[0]
-                    results.append({
-                        "name": name,
-                        "display_name": r.get("display_name", ""),
-                        "lat": r.get("lat", "0"),
-                        "lon": r.get("lon", "0"),
-                        "type": r.get("type", ""),
-                        "category": r.get("category", ""),
-                        "source": "osm"
-                    })
-                return self._json(results)
-            except Exception:
-                return self._json([])
-
-        # Notes API (/api/notes)
-        if method == "POST" and path.startswith("/api/notes/") and path.endswith("/pin"):
-            note_rel = path[len("/api/notes/"):-len("/pin")]
-            if not note_rel.endswith(".md"):
-                note_rel += ".md"
-            pins = set()
-            if CC_NOTES_PINS.exists():
-                try: pins = set(json.loads(CC_NOTES_PINS.read_text()))
-                except Exception: pass
-            if note_rel in pins:
-                pins.discard(note_rel); pinned = False
-            else:
-                pins.add(note_rel); pinned = True
-            CC_NOTES_PINS.write_text(json.dumps(list(pins)))
-            return self._json({"ok": True, "pinned": pinned})
-
-        if method == "GET" and path == "/api/notes":
-            pins = set()
-            if CC_NOTES_PINS.exists():
-                try: pins = set(json.loads(CC_NOTES_PINS.read_text()))
-                except Exception: pass
-            notes = []
-            if CC_NOTES.exists():
-                for f in sorted((p for p in CC_NOTES.rglob("*.md") if ".trash" not in p.parts), key=lambda p: -p.stat().st_mtime):
-                    rel = str(f.relative_to(CC_NOTES))
-                    stat = f.stat()
-                    try:
-                        with open(f, "rb") as _fh: chunk = _fh.read(512).decode("utf-8", errors="replace")
-                        import re as _re
-                        m_html = _re.search(r'<h1[^>]*>(.*?)</h1>', chunk, _re.IGNORECASE)
-                        if m_html:
-                            h1 = _re.sub(r'<[^>]+>', '', m_html.group(1)).strip()
-                        else:
-                            first_line = chunk.split('\n')[0].strip()
-                            h1 = first_line[2:].strip() if first_line.startswith("# ") else ""
-                    except Exception:
-                        h1 = ""
-                    name = h1 or f.stem
-                    notes.append({"path": rel, "name": name, "size": stat.st_size,
-                                  "updated": int(stat.st_mtime), "pinned": rel in pins})
-            notes.sort(key=lambda n: (0 if n["pinned"] else 1, -n["updated"]))
-            return self._json(notes)
-
-        if method == "GET" and path == "/api/notes/trash":
-            trash_dir = CC_NOTES / ".trash"
-            items = []
-            if trash_dir.exists():
-                for f in sorted(trash_dir.glob("*.md"), key=lambda p: -p.stat().st_mtime):
-                    items.append({"name": f.stem, "file": f.name, "updated": int(f.stat().st_mtime)})
-            return self._json(items)
-
-        if method == "POST" and path.startswith("/api/notes/trash/") and path.endswith("/restore"):
-            fname = path[len("/api/notes/trash/"):-len("/restore")]
-            if ".." in fname or "/" in fname:
-                return self._json({"error": "invalid"}, 400)
-            src = CC_NOTES / ".trash" / fname
-            if not src.exists():
-                return self._json({"error": "not found"}, 404)
-            dst = CC_NOTES / fname
-            if dst.exists():
-                stem, ext = src.stem, src.suffix
-                i = 1
-                while (CC_NOTES / f"{stem}-{i}{ext}").exists(): i += 1
-                dst = CC_NOTES / f"{stem}-{i}{ext}"
-            src.rename(dst)
-            return self._json({"ok": True, "path": str(dst.relative_to(CC_NOTES))})
-
-        if method == "DELETE" and path.startswith("/api/notes/trash/"):
-            fname = path[len("/api/notes/trash/"):]
-            if ".." in fname or "/" in fname:
-                return self._json({"error": "invalid"}, 400)
-            f = CC_NOTES / ".trash" / fname
-            if f.exists(): f.unlink()
-            return self._json({"ok": True})
-
-        if path.startswith("/api/notes/"):
-            note_rel = path[len("/api/notes/"):]
-            if ".." in note_rel or note_rel.startswith("/"):
-                return self._json({"error": "invalid path"}, 400)
-            if not note_rel.endswith(".md"):
-                note_rel += ".md"
-            note_path = CC_NOTES / note_rel
-            if method == "GET":
-                if note_path.exists():
-                    return self._json({"content": note_path.read_text(errors="replace"), "path": note_rel})
-                return self._json({"error": "not found"}, 404)
-            if method == "POST":
-                global _notes_version
-                body = self._read_body()
-                content = body.get("content", "")
-                note_path.parent.mkdir(parents=True, exist_ok=True)
-                note_path.write_text(content)
-                _notes_version += 1
-                return self._json({"ok": True, "path": note_rel})
-            if method == "PATCH":
-                body = self._read_body()
-                new_rel = body.get("move_to", "").strip()
-                if not new_rel or ".." in new_rel:
-                    return self._json({"error": "invalid"}, 400)
-                if not new_rel.endswith(".md"):
-                    new_rel += ".md"
-                new_path = CC_NOTES / new_rel
-                if new_path != note_path and note_path.exists():
-                    new_path.parent.mkdir(parents=True, exist_ok=True)
-                    note_path.rename(new_path)
-                    if CC_NOTES_PINS.exists():
-                        try:
-                            pins = set(json.loads(CC_NOTES_PINS.read_text()))
-                            if note_rel in pins:
-                                pins.discard(note_rel)
-                                pins.add(new_rel)
-                                CC_NOTES_PINS.write_text(json.dumps(list(pins)))
-                        except Exception: pass
-                    _notes_version += 1
-                return self._json({"ok": True, "path": new_rel})
-            if method == "DELETE":
-                if note_path.exists():
-                    trash_dir = CC_NOTES / ".trash"
-                    trash_dir.mkdir(parents=True, exist_ok=True)
-                    dest = trash_dir / note_path.name
-                    if dest.exists():
-                        stem, ext = note_path.stem, note_path.suffix
-                        i = 1
-                        while (trash_dir / f"{stem}-{i}{ext}").exists():
-                            i += 1
-                        dest = trash_dir / f"{stem}-{i}{ext}"
-                    note_path.rename(dest)
-                _notes_version += 1
-                return self._json({"ok": True})
-
-        # GET /api/skills — list skills from SQLite
         if method == "GET" and path == "/api/skills":
-            db = get_db()
-            rows = db.execute("SELECT name, content FROM skills ORDER BY name").fetchall()
+            skills_dir = Path(__file__).parent / "skills"
             skills = []
-            for row in rows:
-                text = row["content"]
-                desc, hint = "", ""
-                if text.startswith("---"):
-                    fm_end = text.find("---", 3)
-                    if fm_end > 0:
-                        fm = text[3:fm_end]
-                        for line in fm.splitlines():
-                            if line.startswith("description:"):
-                                desc = line.split(":", 1)[1].strip()
-                            elif line.startswith("argument-hint:"):
-                                hint = line.split(":", 1)[1].strip()
-                skills.append({"name": row["name"], "description": desc, "hint": hint})
+            if skills_dir.exists():
+                for f in sorted(skills_dir.glob("*.md")):
+                    skills.append({"name": f.stem, "file": f.name})
             return self._json(skills)
 
-        # GET /api/skills/<name> — get full skill content
+        # GET /api/skills/<name> — get skill markdown content
         if method == "GET" and path.startswith("/api/skills/"):
             name = path.split("/api/skills/", 1)[1]
             if not name or "/" in name:
                 return self._json({"error": "invalid name"}, 400)
-            db = get_db()
-            row = db.execute("SELECT content FROM skills WHERE name=?", (name,)).fetchone()
-            if not row:
+            skills_dir = Path(__file__).parent / "skills"
+            p = skills_dir / f"{name}.md"
+            if not p.exists():
                 return self._json({"error": "not found"}, 404)
-            return self._json({"name": name, "content": row["content"]})
-
-        # POST /api/skills/<name> — create or update a skill
-        if method == "POST" and path.startswith("/api/skills/"):
-            name = path.split("/api/skills/", 1)[1]
-            if not name or "/" in name:
-                return self._json({"error": "invalid name"}, 400)
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            content = body.get("content", "")
-            if not content.strip():
-                return self._json({"error": "content required"}, 400)
-            db = get_db()
-            db.execute(
-                "INSERT INTO skills(name, content, updated) VALUES(?,?,?)"
-                " ON CONFLICT(name) DO UPDATE SET content=excluded.content, updated=excluded.updated",
-                (name, content, int(time.time())),
-            )
-            db.commit()
-            # Also write flat file for any local tooling that reads ~/.amux/skills/
-            try:
-                skills_dir = CC_HOME / "skills"
-                skills_dir.mkdir(parents=True, exist_ok=True)
-                (skills_dir / (name + ".md")).write_text(content)
-            except Exception:
-                pass
-            # Keep ~/.claude/commands/ in sync so Claude sees the updated skill immediately
-            _sync_skills_to_commands()
-            return self._json({"ok": True, "name": name})
-
-        # DELETE /api/skills/<name> — delete a skill
-        if method == "DELETE" and path.startswith("/api/skills/"):
-            name = path.split("/api/skills/", 1)[1]
-            if not name or "/" in name:
-                return self._json({"error": "invalid name"}, 400)
-            db = get_db()
-            db.execute("DELETE FROM skills WHERE name=?", (name,))
-            db.commit()
-            try:
-                f = CC_HOME / "skills" / (name + ".md")
-                if f.exists():
-                    f.unlink()
-            except Exception:
-                pass
-            return self._json({"ok": True})
+            content = p.read_text()
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Length", str(len(content.encode())))
+            self.end_headers()
+            self.wfile.write(content.encode())
+            return
 
         # GET /api/prefs — read all prefs (or ?key=X for one)
         if method == "GET" and path == "/api/prefs":
@@ -20554,451 +18373,15 @@ class CCHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"ok": False, "output": str(e)}, 500)
 
-        # ── Remote browser endpoints ──
-        if method == "POST" and path == "/api/browser/start":
-            global _rb_profile
-            body = self._read_body()
-            profile = body.get("profile", "").strip()
-            cmd = {"action": "start", "url": body.get("url", "")}
-            if body.get("headed"):
-                cmd["headed"] = True
-            if body.get("record"):
-                cmd["record"] = True
-            if profile and profile != "default":
-                cmd["profile"] = profile
-                _rb_profile = profile
-            else:
-                _rb_profile = "default"
-            result = _rb_send(cmd)
-            if result.get("ok"):
-                result["profile"] = _rb_profile
-            return self._json(result, 200 if result.get("ok") else 500)
 
-        if method == "POST" and path == "/api/browser/stop":
-            global _rb_last_video
-            result = _rb_send({"action": "stop"})
-            _rb_last_video = None
-            webm = result.get("videoPath")
-            captions = result.get("captions") or []
-            if webm and os.path.exists(webm):
-                _rb_process_video(webm, captions or None, profile=_rb_profile)
-            return self._json({"ok": True, "videoReady": bool(_rb_last_video)})
-
-        # POST /api/browser/agent — start AI agent task
-        if method == "POST" and path == "/api/browser/agent":
-            with _rb_agent_lock:
-                if _rb_agent_state["running"]:
-                    return self._json({"error": "agent already running"}, 409)
-            body = self._read_body()
-            task = body.get("task", "").strip()
-            if not task:
-                return self._json({"error": "task required"}, 400)
-            _rb_agent_update(
-                running=True, task=task, step=0, total_steps=0,
-                action="Initializing…", done=False, error=None, video_ready=False,
-                _profile=body.get("profile", _rb_profile),
-            )
-            threading.Thread(
-                target=_run_browser_agent,
-                args=(task, body.get("url", ""), int(body.get("max_steps", 25))),
-                daemon=True,
-            ).start()
-            return self._json({"ok": True})
-
-        # GET /api/browser/agent/status — poll agent progress
-        if method == "GET" and path == "/api/browser/agent/status":
-            with _rb_agent_lock:
-                return self._json(dict(_rb_agent_state))
-
-        # POST /api/browser/agent/stop — cancel running agent
-        if method == "POST" and path == "/api/browser/agent/stop":
-            _rb_agent_update(running=False)
-            return self._json({"ok": True})
-
-        # GET /api/browser/video — download latest recorded video
-        if method == "GET" and path == "/api/browser/video":
-            if not _rb_last_video or not os.path.exists(_rb_last_video):
-                return self._json({"error": "no video"}, 404)
-            ext = Path(_rb_last_video).suffix.lower()
-            mime = "video/mp4" if ext == ".mp4" else "video/webm"
-            data = open(_rb_last_video, "rb").read()
-            fname = Path(_rb_last_video).name
-            self.send_response(200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        # GET /api/browser/profiles — list available profiles
-        if method == "GET" and path == "/api/browser/profiles":
-            default_path = CC_HOME / "playwright-auth" / "profile"
-            profiles = [{"name": "default", "path": str(default_path),
-                         "has_state": _profile_has_state(default_path)}]
-            if _RB_PROFILES_DIR.exists():
-                for d in sorted(_RB_PROFILES_DIR.iterdir()):
-                    if d.is_dir() and not d.name.startswith("."):
-                        profiles.append({"name": d.name, "path": str(d),
-                                         "has_state": _profile_has_state(d)})
-            return self._json({"profiles": profiles, "active": _rb_profile})
-
-        # POST /api/browser/profiles — create a new profile
-        if method == "POST" and path == "/api/browser/profiles":
-            body = self._read_body()
-            name = re.sub(r'[^a-zA-Z0-9_-]', '-', body.get("name", "").strip())
-            if not name or name == "default":
-                return self._json({"error": "invalid profile name"}, 400)
-            profile_dir = _RB_PROFILES_DIR / name
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            return self._json({"ok": True, "name": name}, 201)
-
-        # DELETE /api/browser/profiles/<name>
-        del_profile_m = re.match(r"^/api/browser/profiles/([a-zA-Z0-9_-]+)$", path)
-        if method == "DELETE" and del_profile_m:
-            name = del_profile_m.group(1)
-            if name == "default":
-                return self._json({"error": "cannot delete default profile"}, 400)
-            profile_dir = _RB_PROFILES_DIR / name
-            if profile_dir.exists():
-                import shutil
-                shutil.rmtree(str(profile_dir), ignore_errors=True)
-            return self._json({"ok": True})
-
-        # GET /api/browser/profiles/<name>/export — download profile as zip
-        export_m = re.match(r"^/api/browser/profiles/([a-zA-Z0-9_-]+)/export$", path)
-        if method == "GET" and export_m:
-            import shutil, tempfile, zipfile
-            name = export_m.group(1)
-            if name == "default":
-                profile_dir = CC_HOME / "playwright-auth" / "profile"
-            else:
-                profile_dir = _RB_PROFILES_DIR / name
-            if not profile_dir.exists():
-                return self._json({"error": "profile not found"}, 404)
-            # Zip only the key state files (cookies, storage, etc.) — skip cache/gpu dirs
-            keep_dirs = {"Default"}
-            skip_names = {"Cache", "Code Cache", "GPUCache", "ShaderCache",
-                          "GrShaderCache", "GraphiteDawnCache", "BrowserMetrics-spare.pma",
-                          "Crashpad", "CrashpadMetrics-active.pma"}
-            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
-                tmp_zip = tf.name
-            with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-                for item in profile_dir.rglob("*"):
-                    if item.is_file():
-                        parts = item.relative_to(profile_dir).parts
-                        if parts and parts[0] in skip_names: continue
-                        if len(parts) > 1 and parts[1] in skip_names: continue
-                        zf.write(item, item.relative_to(profile_dir))
-            data = open(tmp_zip, "rb").read()
-            os.unlink(tmp_zip)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Disposition", f'attachment; filename="{name}-profile.zip"')
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        # POST /api/browser/profiles/<name>/import — restore profile from zip upload
-        import_m = re.match(r"^/api/browser/profiles/([a-zA-Z0-9_-]+)/import$", path)
-        if method == "POST" and import_m:
-            import shutil, tempfile, zipfile
-            name = import_m.group(1)
-            if name == "default":
-                profile_dir = CC_HOME / "playwright-auth" / "profile"
-            else:
-                profile_dir = _RB_PROFILES_DIR / name
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
-                tf.write(raw)
-                tmp_zip = tf.name
-            try:
-                with zipfile.ZipFile(tmp_zip) as zf:
-                    zf.extractall(str(profile_dir))
-            except Exception as e:
-                return self._json({"error": f"bad zip: {e}"}, 400)
-            finally:
-                os.unlink(tmp_zip)
-            return self._json({"ok": True, "name": name})
-
-        if method == "POST" and path == "/api/browser/navigate":
-            body = self._read_body()
-            result = _rb_send({"action": "navigate", "url": body.get("url", "")})
-            return self._json(result, 200 if result.get("ok") else 500)
-
-        if method == "POST" and path == "/api/browser/action":
-            body = self._read_body()
-            result = _rb_send(body)
-            return self._json(result, 200 if result.get("ok") else 500)
-
-        if method == "GET" and path == "/api/browser/screenshot":
-            result = _rb_send({"action": "screenshot"})
-            if not result.get("ok") or "data" not in result:
-                return self._json({"error": result.get("error", "no screenshot")}, 500)
-            img_data = base64.b64decode(result["data"])
-            # Always save to a well-known path so agents can Read it safely
-            _ss_dir = Path.home() / ".amux" / "browser-screenshots"
-            _ss_dir.mkdir(parents=True, exist_ok=True)
-            _ss_path = _ss_dir / "latest.jpg"
-            _ss_path.write_bytes(img_data)
-            # If client wants JSON (e.g. agent using ?json=1), return path instead of bytes
-            _want_json = "json=1" in (self.path.split("?", 1)[1] if "?" in self.path else "")
-            if _want_json:
-                return self._json({"ok": True, "path": str(_ss_path), "size": len(img_data),
-                                   "url": result.get("url",""), "title": result.get("title","")})
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(img_data)))
-            self.send_header("Cache-Control", "no-store")
-            if result.get("url"):
-                self.send_header("X-Page-Url", result["url"])
-            if result.get("title"):
-                from urllib.parse import quote
-                self.send_header("X-Page-Title", quote(result["title"]))
-            if result.get("tabs") is not None:
-                import json as _json
-                self.send_header("X-Tabs", _json.dumps(result["tabs"]))
-                self.send_header("X-Active-Tab", str(result.get("activeTab", 0)))
-            self.end_headers()
-            self.wfile.write(img_data)
-            return
-
-        # GET /api/browser/screenshots/latest — serve saved screenshot file (always a valid JPEG)
-        if method == "GET" and path == "/api/browser/screenshots/latest":
-            _ss_path = Path.home() / ".amux" / "browser-screenshots" / "latest.jpg"
-            if not _ss_path.exists():
-                return self._json({"error": "no screenshot taken yet"}, 404)
-            img_data = _ss_path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(img_data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(img_data)
-            return
-
-        # GET /api/metrics — system + per-session resource metrics
-        if method == "GET" and path == "/api/metrics":
-            return self._json(get_system_metrics())
-
-        # GET /api/stats/daily
-        if method == "GET" and path == "/api/stats/daily":
-            return self._json(get_daily_token_stats())
-
-        # POST /api/stats/reset
-        if method == "POST" and path == "/api/stats/reset":
-            # Save current raw totals as baseline (before subtraction)
-            raw_stats = get_daily_token_stats()
-            # Need raw totals (add back any existing baseline)
-            baseline = _load_token_baseline()
-            if baseline:
-                raw_stats["total_input"] += baseline.get("total_input", 0)
-                raw_stats["total_output"] += baseline.get("total_output", 0)
-                bl_sessions = baseline.get("sessions", {})
-                for s in raw_stats["sessions"]:
-                    bl = bl_sessions.get(s["proj_dir"], bl_sessions.get(s["name"], {}))
-                    s["input"] += bl.get("input", 0)
-                    s["output"] += bl.get("output", 0)
-            save_token_baseline(raw_stats)
-            return self._json({"ok": True})
 
         # GET /api/recordings — list all recordings in ~/.amux/recordings/
-        if method == "GET" and path == "/api/recordings":
-            import json as _json
-            recs = []
-            if _RB_RECORDINGS_DIR.exists():
-                video_exts = {".mp4", ".webm", ".mov"}
-                for f in sorted(_RB_RECORDINGS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-                    if f.suffix.lower() in video_exts and f.is_file():
-                        srt = f.with_suffix(".srt")
-                        meta_file = f.with_suffix(".json")
-                        meta = {}
-                        if meta_file.exists():
-                            try: meta = _json.loads(meta_file.read_text())
-                            except Exception: pass
-                        st = f.stat()
-                        recs.append({
-                            "name": f.name, "path": str(f),
-                            "size": st.st_size, "modified": int(st.st_mtime),
-                            "srt": str(srt) if srt.exists() else None,
-                            "profile": meta.get("profile"), "task": meta.get("task"),
-                        })
-            return self._json({"recordings": recs, "dir": str(_RB_RECORDINGS_DIR)})
 
         # GET /api/file/vtt?path=... — convert SRT → WebVTT for <track> elements
-        if method == "GET" and path == "/api/file/vtt":
-            import re as _re
-            srt_p = qs.get("path", [""])[0]
-            if not srt_p:
-                return self._json({"error": "missing path"}, 400)
-            srt_file = Path(srt_p).expanduser()
-            if not srt_file.is_file():
-                return self._json({"error": "not found"}, 404)
-            srt_text = srt_file.read_text(encoding="utf-8", errors="replace")
-            vtt = "WEBVTT\n\n" + _re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt_text)
-            data = vtt.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/vtt; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        # PUT /api/file — write text content back to a file (markdown/text only)
-        if method == "PUT" and path == "/api/file":
-            body = self._read_body()
-            fpath = body.get("path", "")
-            if not fpath:
-                return self._json({"error": "missing path"}, 400)
-            p = Path(fpath).expanduser()
-            if not p.is_absolute():
-                return self._json({"error": "absolute path required"}, 400)
-            WRITABLE_EXTS = {".md", ".markdown", ".mdx", ".txt", ".json",
-                             ".yml", ".yaml", ".toml", ".ini", ".cfg",
-                             ".sh", ".py", ".js", ".ts", ".css", ".html", ".htm"}
-            if p.suffix.lower() not in WRITABLE_EXTS:
-                return self._json({"error": "file type not writable"}, 400)
-            try:
-                p.write_text(body.get("content", ""))
-                return self._json({"ok": True, "path": str(p)})
-            except Exception as e:
-                return self._json({"error": str(e)}, 500)
 
         # GET /api/file?path=...&cwd=...
-        if method == "GET" and path == "/api/file":
-            fpath = qs.get("path", [""])[0]
-            cwd = qs.get("cwd", [""])[0]
-            if not fpath:
-                return self._json({"error": "missing path"}, 400)
-            p = Path(fpath).expanduser()
-            if not p.is_absolute() and cwd:
-                p = Path(cwd).expanduser() / p
-            elif not p.is_absolute():
-                return self._json({"error": "relative path without cwd"}, 400)
-            if not p.is_file():
-                return self._json({"error": "file not found"}, 404)
-            try:
-                ext = p.suffix.lower()
-                IMAGE_MIMES = {
-                    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                    ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
-                    ".bmp": "image/bmp", ".ico": "image/x-icon",
-                }
-                VIDEO_MIMES = {
-                    ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
-                    ".avi": "video/x-msvideo", ".mkv": "video/x-matroska", ".m4v": "video/mp4",
-                }
-                AUDIO_MIMES = {
-                    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
-                    ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
-                }
-                if ext in IMAGE_MIMES:
-                    raw = p.read_bytes()
-                    if len(raw) > 5_000_000:
-                        return self._json({"error": "Image too large (>5 MB)"}, 400)
-                    mime = IMAGE_MIMES[ext]
-                    data_url = f"data:{mime};base64,{base64.b64encode(raw).decode()}"
-                    return self._json({"path": str(p), "is_image": True, "data_url": data_url, "mime": mime})
-                if ext == ".pdf":
-                    raw = p.read_bytes()
-                    if len(raw) > 10_000_000:
-                        return self._json({"error": "PDF too large (>10 MB)"}, 400)
-                    data_url = f"data:application/pdf;base64,{base64.b64encode(raw).decode()}"
-                    return self._json({"path": str(p), "is_pdf": True, "data_url": data_url})
-                if ext in VIDEO_MIMES:
-                    import json as _json
-                    srt_path = p.with_suffix(".srt")
-                    meta_file = p.with_suffix(".json")
-                    meta = {}
-                    if meta_file.exists():
-                        try: meta = _json.loads(meta_file.read_text())
-                        except Exception: pass
-                    return self._json({"path": str(p), "is_video": True, "mime": VIDEO_MIMES[ext],
-                                       "size": p.stat().st_size, "modified": int(p.stat().st_mtime),
-                                       "srt": str(srt_path) if srt_path.exists() else None,
-                                       "profile": meta.get("profile"), "task": meta.get("task")})
-                if ext in AUDIO_MIMES:
-                    return self._json({"path": str(p), "is_audio": True, "mime": AUDIO_MIMES[ext], "size": p.stat().st_size})
-                # Detect other binary files (non-printable bytes in first 8KB)
-                try:
-                    sample = p.read_bytes()[:8192]
-                    if b'\x00' in sample:
-                        return self._json({"path": str(p), "is_binary": True, "size": p.stat().st_size, "ext": ext})
-                except Exception:
-                    pass
-                content = p.read_text(errors="replace")
-                # Limit to 200KB for safety
-                is_md = ext in (".md", ".markdown", ".mdx")
-                is_csv = ext in (".csv", ".tsv")
-                is_html = ext in (".html", ".htm")
-                limit = 5_000_000 if is_csv else 200_000
-                if len(content) > limit:
-                    content = content[:limit] + ("\n... (truncated at 5MB)" if is_csv else "\n\n... (truncated at 200KB)")
-                return self._json({
-                    "path": str(p), "content": content,
-                    "is_markdown": is_md, "is_csv": is_csv, "is_html": is_html,
-                })
-            except Exception as e:
-                return self._json({"error": str(e)}, 500)
 
         # GET /api/file/raw?path=...&cwd=...  — streams binary files with range support
-        if method == "GET" and path == "/api/file/raw":
-            fpath = qs.get("path", [""])[0]
-            cwd = qs.get("cwd", [""])[0]
-            if not fpath:
-                return self._json({"error": "missing path"}, 400)
-            p = Path(fpath).expanduser()
-            if not p.is_absolute() and cwd:
-                p = Path(cwd).expanduser() / p
-            elif not p.is_absolute():
-                return self._json({"error": "relative path without cwd"}, 400)
-            if not p.is_file():
-                return self._json({"error": "file not found"}, 404)
-            ext = p.suffix.lower()
-            ALL_MIMES = {
-                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
-                ".bmp": "image/bmp", ".ico": "image/x-icon",
-                ".pdf": "application/pdf",
-                ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
-                ".avi": "video/x-msvideo", ".mkv": "video/x-matroska", ".m4v": "video/mp4",
-                ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
-                ".m4a": "audio/mp4", ".aac": "audio/aac", ".flac": "audio/flac",
-            }
-            mime = ALL_MIMES.get(ext, "application/octet-stream")
-            file_size = p.stat().st_size
-            range_header = self.headers.get("Range", "")
-            import re as _re
-            if range_header:
-                m = _re.match(r'bytes=(\d*)-(\d*)', range_header)
-                start = int(m.group(1)) if m and m.group(1) else 0
-                end = int(m.group(2)) if m and m.group(2) else file_size - 1
-                end = min(end, file_size - 1)
-                length = end - start + 1
-                self.send_response(206)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                self.send_header("Content-Length", str(length))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                with open(p, "rb") as f:
-                    f.seek(start)
-                    self.wfile.write(f.read(length))
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(file_size))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(p.read_bytes())
-            return
 
         # GET /api/autocomplete/dir?q=...
         if method == "GET" and path == "/api/autocomplete/dir":
@@ -21049,32 +18432,6 @@ class CCHandler(BaseHTTPRequestHandler):
             return self._json(result)
 
         # GET /api/ls?path=...&hidden=0|1
-        if method == "GET" and path == "/api/ls":
-            ls_path = qs.get("path", [""])[0]
-            if not ls_path:
-                return self._json({"error": "missing path"}, 400)
-            show_hidden = qs.get("hidden", ["0"])[0] == "1"
-            p = Path(ls_path).expanduser().resolve()
-            if not p.is_dir():
-                return self._json({"error": "not a directory"}, 400)
-            try:
-                entries = []
-                for item in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-                    if not show_hidden and item.name.startswith('.'):
-                        continue
-                    try:
-                        st = item.stat()
-                        entries.append({
-                            "name": item.name,
-                            "type": "dir" if item.is_dir() else "file",
-                            "size": st.st_size if item.is_file() else None,
-                            "modified": int(st.st_mtime),
-                        })
-                    except (PermissionError, OSError):
-                        pass
-                return self._json({"path": str(p), "parent": str(p.parent) if p.parent != p else None, "entries": entries})
-            except PermissionError:
-                return self._json({"error": "permission denied"}, 403)
 
         # ── Directory upload (Files view) ──
         if method == "POST" and path == "/api/fs/upload":
@@ -21243,117 +18600,76 @@ class CCHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
-        # ── Board API ──
-        if path == "/api/board" or path.startswith("/api/board/"):
-            db = get_db()
+        # ── Tasks API (task progress files) ──
+        if path.startswith("/api/tasks/"):
+            task_m = re.match(r"^/api/tasks/([A-Za-z0-9_-]+)(/snapshot)?$", path)
+            if task_m:
+                tid = task_m.group(1)
+                is_snapshot = task_m.group(2) == "/snapshot"
 
-            # GET /api/board — list all non-deleted issues
+                if is_snapshot and method == "POST":
+                    # Trigger LLM summarization for all sessions bound to this task
+                    task = _kanban_get(tid)
+                    if not task:
+                        return self._json({"error": "task not found"}, 404)
+                    results = []
+                    for sess in task.get("sessions", []):
+                        summary = _summarize_session(sess, tid)
+                        if summary:
+                            results.append({"session": sess, "ok": True})
+                        else:
+                            results.append({"session": sess, "ok": False})
+                    return self._json({"ok": True, "results": results})
+
+                if method == "GET" and not is_snapshot:
+                    p = _task_file(tid)
+                    if not p.exists():
+                        return self._json({"error": "task not found"}, 404)
+                    content = p.read_text()
+                    return self._json({"id": tid, "content": content})
+
+        # ── Board API (kanban.md-backed) ──
+        if path == "/api/board" or path.startswith("/api/board/"):
+            # GET /api/board — list all tasks
             if method == "GET" and path == "/api/board":
                 return self._json(_load_board())
 
-            # POST /api/board — create issue
+            # GET /api/board/statuses — return fixed kanban columns
+            if path == "/api/board/statuses" and method == "GET":
+                return self._json(_load_board_statuses())
+
+            # POST /api/board — create task
             if method == "POST" and path == "/api/board":
                 body = self._read_body()
                 title = body.get("title", "").strip()
                 if not title:
                     return self._json({"error": "missing title"}, 400)
-                session = body.get("session", "").strip()
-                prefix = _prefix_from_session(session)
-                item_id = _next_issue_id(prefix)
-                now = int(time.time())
                 status = body.get("status", "todo")
-                due = body.get("due", "").strip() or None
-                due_time = body.get("due_time", "").strip() or None
-                creator = body.get("creator", "")
-                desc = body.get("desc", "").strip()
-                tags = [t for t in body.get("tags", []) if t]
-                owner_type = body.get("owner_type", "agent" if session else "human")
-                if owner_type not in ("human", "agent"):
-                    owner_type = "human"
-                db.execute(
-                    """INSERT INTO issues (id, title, desc, status, session, creator, due, due_time, created, updated, owner_type)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (item_id, title, desc, status, session or None, creator, due, due_time, now, now, owner_type),
-                )
-                for tag in tags:
-                    db.execute(
-                        "INSERT OR IGNORE INTO issue_tags (issue_id, tag) VALUES (?, ?)",
-                        (item_id, tag),
-                    )
-                db.commit()
-                _sse_cache["board"]["time"] = 0  # invalidate SSE cache
-                item = _item_by_id(item_id)
-                _push_ical_bg()
-                _req_tl.event = {"type": "board", "action": "created", "target": item_id,
-                                 "session": session, "detail": f"{item_id}: {title}"}
-                return self._json(item, 201)
-
-            # POST /api/board/clear-done — soft-delete all done issues
-            if method == "POST" and path == "/api/board/clear-done":
-                now = int(time.time())
-                db.execute(
-                    "UPDATE issues SET deleted = ? WHERE status = 'done' AND deleted IS NULL", (now,)
-                )
-                db.commit()
+                priority = body.get("priority", "P2")
+                sessions = body.get("sessions", [])
+                # also accept legacy "session" field
+                if not sessions and body.get("session"):
+                    sessions = [body["session"]]
+                task = _kanban_create(title, status=status, priority=priority, sessions=sessions)
                 _sse_cache["board"]["time"] = 0
-                remaining = db.execute(
-                    "SELECT COUNT(*) FROM issues WHERE deleted IS NULL"
-                ).fetchone()[0]
-                _push_ical_bg()
+                _req_tl.event = {"type": "board", "action": "created", "target": task["id"],
+                                 "session": sessions[0] if sessions else "", "detail": f"{task['id']}: {title}"}
+                return self._json(_item_by_id(task["id"]), 201)
+
+            # POST /api/board/clear-done — move all done tasks to discarded
+            if method == "POST" and path == "/api/board/clear-done":
+                sections = _parse_kanban()
+                for t in sections.get("done", []):
+                    t["status"] = "discarded"
+                    t["done"] = True
+                    sections["discarded"].insert(0, t)
+                sections["done"] = []
+                _write_kanban(sections)
+                _sse_cache["board"]["time"] = 0
+                remaining = sum(len(v) for k, v in sections.items() if k != "discarded")
                 return self._json({"ok": True, "remaining": remaining})
 
-            # GET /api/board/statuses
-            if path == "/api/board/statuses":
-                if method == "GET":
-                    return self._json(_load_board_statuses())
-                # POST /api/board/statuses — add custom column
-                if method == "POST":
-                    body = self._read_body()
-                    label = body.get("label", "").strip()
-                    if not label:
-                        return self._json({"error": "missing label"}, 400)
-                    sid = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:30]
-                    if not sid:
-                        return self._json({"error": "invalid label"}, 400)
-                    existing = [r["id"] for r in db.execute("SELECT id FROM statuses").fetchall()]
-                    if sid in existing:
-                        base = sid
-                        for i in range(2, 20):
-                            candidate = f"{base}-{i}"
-                            if candidate not in existing:
-                                sid = candidate
-                                break
-                    max_pos = db.execute("SELECT COALESCE(MAX(position),0) FROM statuses").fetchone()[0]
-                    db.execute(
-                        "INSERT OR IGNORE INTO statuses (id, label, position, is_builtin) VALUES (?, ?, ?, 0)",
-                        (sid, label, max_pos + 1),
-                    )
-                    db.commit()
-                    return self._json({"id": sid, "label": label}, 201)
-
-            # DELETE/PATCH /api/board/statuses/<id>
-            status_m = re.match(r"^/api/board/statuses/([a-z0-9-]+)$", path)
-            if status_m:
-                sid = status_m.group(1)
-                if method == "DELETE":
-                    if sid in ("backlog", "todo", "doing", "done", "discarded"):
-                        return self._json({"error": "cannot delete built-in status"}, 400)
-                    db.execute("DELETE FROM statuses WHERE id = ? AND is_builtin = 0", (sid,))
-                    db.execute(
-                        "UPDATE issues SET status = 'todo' WHERE status = ? AND deleted IS NULL", (sid,)
-                    )
-                    db.commit()
-                    _sse_cache["board"]["time"] = 0
-                    return self._json({"ok": True})
-                if method == "PATCH":
-                    body = self._read_body()
-                    label = body.get("label", "").strip()
-                    if label:
-                        db.execute("UPDATE statuses SET label = ? WHERE id = ?", (label, sid))
-                        db.commit()
-                    return self._json({"ok": True})
-
-            # POST /api/board/<id>/claim — atomic task claim for multi-agent coordination
+            # POST /api/board/<id>/claim — claim a task for a session
             claim_m = re.match(r"^/api/board/([A-Za-z0-9_-]+)/claim$", path)
             if claim_m and method == "POST":
                 bid = claim_m.group(1)
@@ -21361,27 +18677,15 @@ class CCHandler(BaseHTTPRequestHandler):
                 session_name = body.get("session", "").strip()
                 if not session_name:
                     return self._json({"error": "missing session"}, 400)
-                row = db.execute(
-                    "SELECT id, status, owner_type, session FROM issues WHERE id = ? AND deleted IS NULL",
-                    (bid,),
-                ).fetchone()
-                if not row:
+                task = _kanban_get(bid)
+                if not task:
                     return self._json({"error": "item not found"}, 404)
-                if dict(row)["owner_type"] != "agent":
-                    return self._json({"error": "item is not an agent task"}, 409)
-                if dict(row)["status"] not in ("todo", "backlog"):
-                    return self._json({"error": f"item not available (status: {dict(row)['status']})"}, 409)
-                now = int(time.time())
-                # Atomic claim: only succeeds if still todo/backlog
-                db.execute(
-                    "UPDATE issues SET status='doing', session=?, updated=?"
-                    " WHERE id=? AND status IN ('todo','backlog') AND deleted IS NULL",
-                    (session_name, now, bid),
-                )
-                db.commit()
-                updated = db.execute("SELECT session FROM issues WHERE id=?", (bid,)).fetchone()
-                if not updated or dict(updated)["session"] != session_name:
-                    return self._json({"error": "claim failed — taken by another session"}, 409)
+                if task["status"] not in ("todo", "backlog"):
+                    return self._json({"error": f"item not available (status: {task['status']})"}, 409)
+                sessions = task.get("sessions", [])
+                if session_name not in sessions:
+                    sessions = sessions + [session_name]
+                updated = _kanban_update(bid, status="doing", sessions=sessions)
                 _sse_cache["board"]["time"] = 0
                 return self._json(_item_by_id(bid))
 
@@ -21389,50 +18693,33 @@ class CCHandler(BaseHTTPRequestHandler):
             board_m = re.match(r"^/api/board/([A-Za-z0-9_-]+)$", path)
             if board_m:
                 bid = board_m.group(1)
-                exists = db.execute(
-                    "SELECT id FROM issues WHERE id = ? AND deleted IS NULL", (bid,)
-                ).fetchone()
-                if not exists:
+                if not _kanban_get(bid):
                     return self._json({"error": "item not found"}, 404)
 
                 if method == "PATCH":
                     body = self._read_body()
-                    now = int(time.time())
-                    set_clauses, params = [], []
-                    for k in ("title", "desc", "status", "session", "due", "due_time", "owner_type", "pinned"):
-                        if k in body:
-                            set_clauses.append(f"{k} = ?")
-                            v = body[k]
-                            params.append(None if v == "" and k in ("session", "due", "due_time") else v)
-                    if "creator" in body:
-                        set_clauses.append("creator = ?")
-                        params.append(body["creator"])
-                    set_clauses.append("updated = ?")
-                    params.append(now)
-                    params.append(bid)
-                    if set_clauses:
-                        db.execute(
-                            f"UPDATE issues SET {', '.join(set_clauses)} WHERE id = ?", params
-                        )
-                    if "tags" in body:
-                        db.execute("DELETE FROM issue_tags WHERE issue_id = ?", (bid,))
-                        for tag in (body["tags"] or []):
-                            if tag:
-                                db.execute(
-                                    "INSERT OR IGNORE INTO issue_tags (issue_id, tag) VALUES (?, ?)",
-                                    (bid, tag),
-                                )
-                    db.commit()
+                    kwargs = {}
+                    if "title" in body:
+                        kwargs["title"] = body["title"]
+                    if "status" in body:
+                        kwargs["status"] = body["status"]
+                    if "priority" in body:
+                        kwargs["priority"] = body["priority"]
+                    if "sessions" in body:
+                        kwargs["sessions"] = body["sessions"]
+                    elif "session" in body and body["session"]:
+                        # legacy: add single session
+                        existing = _kanban_get(bid) or {}
+                        sess = existing.get("sessions", [])
+                        if body["session"] not in sess:
+                            kwargs["sessions"] = sess + [body["session"]]
+                    _kanban_update(bid, **kwargs)
                     _sse_cache["board"]["time"] = 0
-                    _push_ical_bg()
                     return self._json(_item_by_id(bid))
 
                 if method == "DELETE":
-                    now = int(time.time())
-                    db.execute("UPDATE issues SET deleted = ? WHERE id = ?", (now, bid))
-                    db.commit()
+                    _kanban_delete(bid)
                     _sse_cache["board"]["time"] = 0
-                    _push_ical_bg()
                     return self._json({"ok": True, "deleted": bid})
 
             return self._json({"error": "not found"}, 404)
@@ -21454,140 +18741,6 @@ class CCHandler(BaseHTTPRequestHandler):
 
 
         # ── Schedules API ─────────────────────────────────────────────────────
-        if path == "/api/schedules" or path.startswith("/api/schedules/"):
-            import time as _time
-            from datetime import datetime as _dt
-
-            def _sched_row_to_dict(row, cols):
-                return dict(zip(cols, row))
-
-            def _sched_cols(db):
-                return [d[1] for d in db.execute("PRAGMA table_info(schedules)").fetchall()]
-
-            # GET /api/schedules
-            if method == "GET" and path == "/api/schedules":
-                db = get_db()
-                rows = db.execute(
-                    "SELECT * FROM schedules WHERE deleted IS NULL ORDER BY next_run ASC, created ASC"
-                ).fetchall()
-                cols = _sched_cols(db)
-                self._json([_sched_row_to_dict(r, cols) for r in rows])
-                return
-
-            # GET /api/schedules/runs — recent runs across all schedules
-            if method == "GET" and path == "/api/schedules/runs":
-                db = get_db()
-                rows = db.execute(
-                    "SELECT sr.id, sr.schedule_id, sr.ran_at, sr.status, sr.note, s.title "
-                    "FROM schedule_runs sr LEFT JOIN schedules s ON s.id = sr.schedule_id "
-                    "ORDER BY sr.ran_at DESC LIMIT 50"
-                ).fetchall()
-                self._json([dict(r) for r in rows])
-                return
-
-            # POST /api/schedules
-            if method == "POST" and path == "/api/schedules":
-                db = get_db()
-                data = self._read_body()
-                now_ts = int(_time.time())
-                sid = _next_issue_id("SCHED")
-                stype = data.get("sched_type", "once")
-                schedule_expr = (data.get("schedule_expr") or "").strip()
-                run_at = data.get("run_at", _dt.now().strftime("%Y-%m-%dT%H:%M"))
-                sched = {
-                    "id": sid, "title": data.get("title", ""),
-                    "session": data.get("session", ""),
-                    "command": data.get("command", ""),
-                    "sched_type": stype,
-                    "recurrence": data.get("recurrence"),
-                    "run_at": run_at, "next_run": run_at,
-                    "last_run": None, "enabled": 1, "run_count": 0,
-                    "schedule_expr": schedule_expr or None,
-                    "created": now_ts, "updated": now_ts, "deleted": None,
-                }
-                # compute next_run — prefer schedule_expr if provided
-                if schedule_expr:
-                    stype = "recurring"
-                    sched["sched_type"] = stype
-                    sched["next_run"] = _parse_next_run(schedule_expr) or run_at
-                else:
-                    sched["next_run"] = _next_run_dt(sched) or run_at
-                db.execute(
-                    """INSERT INTO schedules (id,title,session,command,sched_type,recurrence,
-                       run_at,next_run,last_run,enabled,run_count,schedule_expr,created,updated,deleted)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (sched["id"], sched["title"], sched["session"], sched["command"],
-                     sched["sched_type"], sched["recurrence"], sched["run_at"],
-                     sched["next_run"], sched["last_run"], sched["enabled"],
-                     sched["run_count"], sched["schedule_expr"],
-                     sched["created"], sched["updated"], sched["deleted"])
-                )
-                db.commit()
-                self._json(sched, 201)
-                return
-
-            sched_id = path.split("/api/schedules/", 1)[-1].split("?")[0]
-
-            # GET /api/schedules/<id>/runs
-            if method == "GET" and sched_id.endswith("/runs"):
-                sid_for_runs = sched_id[:-5]  # strip "/runs"
-                db = get_db()
-                rows = db.execute(
-                    "SELECT id, schedule_id, ran_at, status, note FROM schedule_runs "
-                    "WHERE schedule_id=? ORDER BY ran_at DESC LIMIT 20",
-                    (sid_for_runs,)
-                ).fetchall()
-                self._json([dict(r) for r in rows])
-                return
-
-            # GET /api/schedules/<id>
-            if method == "GET":
-                db = get_db()
-                row = db.execute("SELECT * FROM schedules WHERE id=?", (sched_id,)).fetchone()
-                if not row:
-                    self._json({"error": "not found"}, 404); return
-                self._json(_sched_row_to_dict(row, _sched_cols(db)))
-                return
-
-            # PATCH /api/schedules/<id>
-            if method == "PATCH":
-                db = get_db()
-                row = db.execute("SELECT * FROM schedules WHERE id=?", (sched_id,)).fetchone()
-                if not row:
-                    self._json({"error": "not found"}, 404); return
-                cols = _sched_cols(db)
-                sched = _sched_row_to_dict(row, cols)
-                body = self._read_body()
-                for k in ("title","session","command","sched_type","recurrence","run_at","enabled","schedule_expr"):
-                    if k in body:
-                        sched[k] = body[k]
-                expr = (sched.get("schedule_expr") or "").strip()
-                if expr:
-                    sched["sched_type"] = "recurring"
-                    sched["next_run"] = _parse_next_run(expr) or sched.get("run_at", "")
-                else:
-                    sched["next_run"] = _next_run_dt(sched) or sched.get("run_at", "")
-                sched["updated"] = int(_time.time())
-                db.execute(
-                    """UPDATE schedules SET title=?,session=?,command=?,sched_type=?,recurrence=?,
-                       run_at=?,next_run=?,enabled=?,schedule_expr=?,updated=? WHERE id=?""",
-                    (sched["title"], sched["session"], sched["command"], sched["sched_type"],
-                     sched["recurrence"], sched["run_at"], sched["next_run"],
-                     sched["enabled"], sched.get("schedule_expr"), sched["updated"], sched_id)
-                )
-                db.commit()
-                self._json(sched)
-                return
-
-            # DELETE /api/schedules/<id>
-            if method == "DELETE":
-                db = get_db()
-                db.execute("UPDATE schedules SET deleted=?,updated=? WHERE id=?",
-                           (int(_time.time()), int(_time.time()), sched_id))
-                db.commit()
-
-                self._json({"deleted": sched_id})
-                return
 
         # ── Reports API ───────────────────────────────────────────────────────
         if path == "/api/reports" or path.startswith("/api/reports/"):
@@ -21690,17 +18843,6 @@ class CCHandler(BaseHTTPRequestHandler):
                 return self._json({"data":cached,"refreshed_at":row["last_refresh"]})
 
                 # GET /api/calendar.ics — iCal subscription feed
-        if method == "GET" and path == "/api/calendar.ics":
-            ical_text = _generate_ical()
-            body = ical_text.encode("utf-8")
-            self.send_response(200)
-            self._cors()
-            self.send_header("Content-Type", "text/calendar; charset=utf-8")
-            self.send_header("Content-Disposition", 'inline; filename="amux.ics"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
 
         # GET /api/sync?since=<unix_seconds> — delta sync for offline clients
         if method == "GET" and path == "/api/sync":
@@ -21736,6 +18878,95 @@ class CCHandler(BaseHTTPRequestHandler):
         # GET /api/tmux-sessions (unregistered tmux sessions)
         if method == "GET" and path == "/api/tmux-sessions":
             return self._json(list_tmux_sessions())
+
+        # POST /api/sessions/start — create N sessions bound to a task
+        if method == "POST" and path == "/api/sessions/start":
+            body = self._read_body()
+            task_id = body.get("task_id", "").strip()
+            count = max(1, min(int(body.get("count", 1)), 10))
+            dir_path = body.get("dir", "").strip()
+            desc = body.get("desc", "").strip()
+            flags = body.get("flags", "").strip()
+            if not task_id:
+                return self._json({"error": "missing task_id"}, 400)
+            task = _kanban_get(task_id)
+            if not task:
+                return self._json({"error": f"task '{task_id}' not found"}, 404)
+            CC_SESSIONS.mkdir(parents=True, exist_ok=True)
+            created = []
+            for i in range(count):
+                slug = re.sub(r"[^a-z0-9]", "-", task_id.lower())[:20]
+                base_name = f"{slug}-{i+1}" if count > 1 else slug
+                name = base_name
+                suffix = 1
+                while (CC_SESSIONS / f"{name}.env").exists():
+                    name = f"{base_name}-{suffix}"
+                    suffix += 1
+                cfg = {"CC_FLAGS": flags}
+                if dir_path:
+                    Path(dir_path).expanduser().mkdir(parents=True, exist_ok=True)
+                    cfg["CC_DIR"] = dir_path
+                if desc:
+                    cfg["CC_DESC"] = desc
+                env_file = CC_SESSIONS / f"{name}.env"
+                _write_env(env_file, cfg)
+                meta = {"created_at": int(time.time()), "task_id": task_id, "start_count": 0}
+                _save_meta(name, meta)
+                start_session(name)
+                created.append(name)
+            # Bind sessions to task in kanban.md
+            existing_sessions = task.get("sessions", [])
+            _kanban_update(task_id, sessions=existing_sessions + created, status="doing")
+            _sse_cache["board"]["time"] = 0
+            return self._json({"ok": True, "task_id": task_id, "sessions": created})
+
+        # POST /api/sessions/import — register existing tmux session into a task
+        if method == "POST" and path == "/api/sessions/import":
+            body = self._read_body()
+            tmux_sess = body.get("name", "").strip()
+            task_id = body.get("task_id", "").strip()
+            title = body.get("title", "").strip()
+            if not tmux_sess:
+                return self._json({"error": "missing name"}, 400)
+            # Verify tmux session exists
+            r = subprocess.run(
+                ["tmux", "has-session", "-t", tmux_sess],
+                capture_output=True, timeout=5,
+            )
+            if r.returncode != 0:
+                return self._json({"error": f"tmux session '{tmux_sess}' not found"}, 404)
+            # Create or update amux session registration
+            cc_name = re.sub(r"[^a-zA-Z0-9_-]", "-", tmux_sess)
+            env_file = CC_SESSIONS / f"{cc_name}.env"
+            if not env_file.exists():
+                cwd = ""
+                try:
+                    res = subprocess.run(
+                        ["tmux", "display-message", "-t", tmux_sess, "-p", "#{pane_current_path}"],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    cwd = res.stdout.strip() if res.returncode == 0 else ""
+                except Exception:
+                    pass
+                _write_env(env_file, {"CC_DIR": cwd, "CC_FLAGS": ""})
+            # Create task if not provided
+            if not task_id:
+                task_title = title or f"Imported: {tmux_sess}"
+                task = _kanban_create(task_title, status="doing", sessions=[cc_name])
+                task_id = task["id"]
+            else:
+                task = _kanban_get(task_id)
+                if not task:
+                    return self._json({"error": f"task '{task_id}' not found"}, 404)
+                existing = task.get("sessions", [])
+                if cc_name not in existing:
+                    _kanban_update(task_id, sessions=existing + [cc_name])
+            # Save task_id in session meta
+            meta = _load_meta(cc_name) or {}
+            meta["task_id"] = task_id
+            _save_meta(cc_name, meta)
+            _sse_cache["board"]["time"] = 0
+            return self._json({"ok": True, "name": cc_name, "task_id": task_id})
 
         # POST /api/sessions/connect (adopt existing tmux session)
         if method == "POST" and path == "/api/sessions/connect":
@@ -21977,28 +19208,6 @@ class CCHandler(BaseHTTPRequestHandler):
             return self._json({"error": "not found"}, 404)
 
         # ── Cloud Waitlist ──
-        if path == "/api/waitlist":
-            db = get_db()
-            if method == "POST":
-                body = self._read_body()
-                email = body.get("email", "").strip().lower()
-                if not email or "@" not in email:
-                    return self._json({"error": "invalid email"}, 400)
-                note = body.get("note", "").strip()[:500]
-                try:
-                    db.execute(
-                        "INSERT INTO waitlist (email, note, ts) VALUES (?,?,?)",
-                        (email, note or None, int(time.time()))
-                    )
-                    db.commit()
-                    return self._json({"ok": True})
-                except sqlite3.IntegrityError:
-                    return self._json({"ok": True, "already": True})
-            if method == "GET":
-                rows = db.execute(
-                    "SELECT id, email, note, ts FROM waitlist ORDER BY ts DESC"
-                ).fetchall()
-                return self._json([dict(r) for r in rows])
 
         # ── Identity (cloud user info forwarded by gateway) ──────────────────
         if path == "/api/identity" and method == "GET":
@@ -22056,287 +19265,6 @@ class CCHandler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
 
         # ── Org / Team / Invites ──────────────────────────────────────────────
-        if path.startswith("/api/org") or path.startswith("/invite/"):
-            import secrets as _sec
-            db = get_db()
-
-            def _get_org():
-                row = db.execute("SELECT * FROM org WHERE id='default'").fetchone()
-                if not row:
-                    db.execute("INSERT INTO org (id, name, created_at) VALUES ('default','My Workspace',?)",
-                               (int(time.time()),))
-                    db.commit()
-                    row = db.execute("SELECT * FROM org WHERE id='default'").fetchone()
-                return dict(row)
-
-            # GET /api/org — org info + member count
-            if method == "GET" and path == "/api/org":
-                org = _get_org()
-                members = db.execute("SELECT COUNT(*) FROM org_members").fetchone()[0]
-                invites = db.execute(
-                    "SELECT COUNT(*) FROM org_invites WHERE used_at IS NULL AND expires_at > ?",
-                    (int(time.time()),)
-                ).fetchone()[0]
-                return self._json({**org, "member_count": members, "invite_count": invites})
-
-            # PATCH /api/org — rename workspace
-            if method == "PATCH" and path == "/api/org":
-                body = self._read_body()
-                name = body.get("name", "").strip()[:80]
-                if not name:
-                    return self._json({"error": "name required"}, 400)
-                _get_org()
-                db.execute("UPDATE org SET name=? WHERE id='default'", (name,))
-                db.commit()
-                return self._json({"ok": True, "name": name})
-
-            # GET /api/org/members
-            if method == "GET" and path == "/api/org/members":
-                rows = db.execute(
-                    "SELECT id, email, name, role, joined_at FROM org_members ORDER BY joined_at"
-                ).fetchall()
-                return self._json([dict(r) for r in rows])
-
-            # DELETE /api/org/members/:id
-            if method == "DELETE" and path.startswith("/api/org/members/"):
-                mid = path[len("/api/org/members/"):]
-                db.execute("DELETE FROM org_members WHERE id=?", (mid,))
-                db.commit()
-                return self._json({"ok": True})
-
-            # GET /api/org/invites — list pending invites
-            if method == "GET" and path == "/api/org/invites":
-                now = int(time.time())
-                rows = db.execute(
-                    "SELECT token, email, created_at, expires_at, used_at, used_by "
-                    "FROM org_invites WHERE used_at IS NULL AND expires_at > ? ORDER BY created_at DESC",
-                    (now,)
-                ).fetchall()
-                host = self.headers.get("Host", "localhost:8822")
-                scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
-                base = f"{scheme}://{host}"
-                return self._json([{**dict(r), "url": f"{base}/invite/{r['token']}"} for r in rows])
-
-            # POST /api/org/invites — create invite
-            if method == "POST" and path == "/api/org/invites":
-                body = self._read_body()
-                email = body.get("email", "").strip().lower() or None
-                token = _sec.token_urlsafe(24)
-                now = int(time.time())
-                expires = now + 7 * 86400  # 7 days
-                db.execute(
-                    "INSERT INTO org_invites (token, email, created_at, expires_at) VALUES (?,?,?,?)",
-                    (token, email, now, expires)
-                )
-                db.commit()
-                host = self.headers.get("Host", "localhost:8822")
-                scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
-                url = f"{scheme}://{host}/invite/{token}"
-                return self._json({"token": token, "url": url, "expires_at": expires}, 201)
-
-            # DELETE /api/org/invites/:token
-            if method == "DELETE" and path.startswith("/api/org/invites/"):
-                tok = path[len("/api/org/invites/"):]
-                db.execute("DELETE FROM org_invites WHERE token=?", (tok,))
-                db.commit()
-                return self._json({"ok": True})
-
-            # GET /invite/:token — landing page
-            if method == "GET" and path.startswith("/invite/"):
-                tok = path[len("/invite/"):]
-                now = int(time.time())
-                row = db.execute(
-                    "SELECT * FROM org_invites WHERE token=? AND used_at IS NULL AND expires_at > ?",
-                    (tok, now)
-                ).fetchone()
-                org = _get_org()
-                if not row:
-                    html = f"""<!doctype html><html><head><meta charset=utf-8><title>Invalid Invite</title>
-<style>body{{font-family:system-ui;background:#0d0d0d;color:#e8e8e8;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}
-.card{{background:#1a1a1a;border:1px solid #333;border-radius:12px;padding:32px;max-width:400px;text-align:center}}
-h2{{margin:0 0 12px;color:#f87171}}p{{color:#888;margin:0}}</style></head>
-<body><div class=card><h2>Invite expired or invalid</h2><p>This invite link is no longer valid.</p></div></body></html>"""
-                    return self._html(html, 410)
-                host = self.headers.get("Host", "localhost:8822")
-                scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
-                redirect = f"{scheme}://{host}/"
-                html = f"""<!doctype html><html><head><meta charset=utf-8><title>Join {org['name']}</title>
-<style>body{{font-family:system-ui;background:#0d0d0d;color:#e8e8e8;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}
-.card{{background:#1a1a1a;border:1px solid #333;border-radius:12px;padding:40px;max-width:420px;text-align:center;width:100%}}
-h1{{margin:0 0 6px;font-size:1.4rem}}.org{{color:#a78bfa;font-weight:600}}
-p{{color:#888;margin:12px 0 28px;font-size:0.9rem;line-height:1.5}}
-.btn{{background:#a78bfa;color:#000;border:none;border-radius:8px;padding:12px 32px;font-size:1rem;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}}
-.btn:hover{{background:#c4b5fd}}.note{{font-size:0.75rem;color:#555;margin-top:16px}}</style></head>
-<body><div class=card>
-<h1>You&#39;re invited to join</h1>
-<div class=org>{org['name']}</div>
-<p>Someone has shared their amux workspace with you.<br>Click below to open it.</p>
-<a class=btn href="{redirect}?invite_token={tok}">Accept Invite</a>
-<div class=note>This invite expires in 7 days.</div>
-</div></body></html>"""
-                return self._html(html)
-
-            # POST /invite/:token — mark used (called by frontend after auth)
-            if method == "POST" and path.startswith("/invite/"):
-                tok = path[len("/invite/"):]
-                body = self._read_body()
-                used_by = body.get("email", "").strip() or body.get("name", "").strip() or "anonymous"
-                now = int(time.time())
-                row = db.execute(
-                    "SELECT * FROM org_invites WHERE token=? AND used_at IS NULL AND expires_at > ?",
-                    (tok, now)
-                ).fetchone()
-                if not row:
-                    return self._json({"error": "invalid or expired invite"}, 410)
-                db.execute("UPDATE org_invites SET used_at=?, used_by=? WHERE token=?",
-                           (now, used_by, tok))
-                # Add to members if not already there
-                mid = _sec.token_urlsafe(12)
-                try:
-                    db.execute(
-                        "INSERT INTO org_members (id, email, name, role, joined_at) VALUES (?,?,?,?,?)",
-                        (mid, used_by, body.get("name", "").strip() or None, "member", now)
-                    )
-                except Exception:
-                    pass
-                db.commit()
-                return self._json({"ok": True})
-
-        # ── CRM / People ─────────────────────────────────────────────────────
-        if path == "/api/crm/contacts" or path.startswith("/api/crm/"):
-            global _crm_version
-            import secrets as _csec, datetime as _dt
-            db = get_db()
-            now = int(time.time())
-            today = _dt.date.today().isoformat()
-
-            # GET /api/crm/contacts[?q=]
-            if method == "GET" and path == "/api/crm/contacts":
-                q = qs.get("q", [""])[0].strip()
-                sql = (
-                    "SELECT c.id,c.name,c.company,c.role,c.email,c.linkedin,c.twitter,c.phone,"
-                    "(SELECT date FROM crm_interactions WHERE contact_id=c.id ORDER BY date DESC LIMIT 1) AS last_date,"
-                    "(SELECT follow_up_date FROM crm_interactions WHERE contact_id=c.id AND follow_up_date IS NOT NULL ORDER BY follow_up_date ASC LIMIT 1) AS next_followup,"
-                    "(SELECT follow_up_note FROM crm_interactions WHERE contact_id=c.id AND follow_up_date IS NOT NULL ORDER BY follow_up_date ASC LIMIT 1) AS next_followup_note "
-                    "FROM crm_contacts c WHERE c.deleted IS NULL"
-                )
-                params: tuple = ()
-                if q:
-                    sql += " AND (c.name LIKE ? OR c.company LIKE ? OR c.role LIKE ?)"
-                    params = (f"%{q}%", f"%{q}%", f"%{q}%")
-                sql += " ORDER BY CASE WHEN last_date IS NULL THEN 0 ELSE 1 END DESC, last_date ASC"
-                rows = db.execute(sql, params).fetchall()
-                contacts = []
-                for r in rows:
-                    c = dict(r)
-                    c["tags"] = [row["tag"] for row in db.execute("SELECT tag FROM crm_tags WHERE contact_id=?", (c["id"],)).fetchall()]
-                    contacts.append(c)
-                return self._json(contacts)
-
-            # POST /api/crm/contacts
-            if method == "POST" and path == "/api/crm/contacts":
-                body = self._read_body()
-                name = body.get("name", "").strip()
-                if not name:
-                    return self._json({"error": "name required"}, 400)
-                cid = _next_issue_id("PPL")
-                db.execute(
-                    "INSERT INTO crm_contacts (id,name,company,role,email,linkedin,twitter,phone,notes,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (cid, name, body.get("company",""), body.get("role",""), body.get("email",""),
-                     body.get("linkedin",""), body.get("twitter",""), body.get("phone",""),
-                     body.get("notes",""), now, now)
-                )
-                for tag in body.get("tags", []):
-                    tag = tag.strip()
-                    if tag:
-                        try: db.execute("INSERT INTO crm_tags (contact_id,tag) VALUES (?,?)", (cid, tag))
-                        except Exception: pass
-                db.commit()
-                _crm_version += 1
-                return self._json({"id": cid, "ok": True}, 201)
-
-            # GET/PATCH/DELETE /api/crm/contacts/:id
-            _m_c = re.match(r"^/api/crm/contacts/([^/]+)$", path)
-            if _m_c:
-                cid = _m_c.group(1)
-                if method == "GET":
-                    row = db.execute("SELECT * FROM crm_contacts WHERE id=? AND deleted IS NULL", (cid,)).fetchone()
-                    if not row: return self._json({"error": "not found"}, 404)
-                    c = dict(row)
-                    c["tags"] = [r["tag"] for r in db.execute("SELECT tag FROM crm_tags WHERE contact_id=?", (cid,)).fetchall()]
-                    c["interactions"] = [dict(r) for r in db.execute("SELECT * FROM crm_interactions WHERE contact_id=? ORDER BY date DESC, created DESC", (cid,)).fetchall()]
-                    return self._json(c)
-                if method == "PATCH":
-                    body = self._read_body()
-                    allowed = {"name","company","role","email","linkedin","twitter","phone","notes"}
-                    fields = {k: v for k, v in body.items() if k in allowed}
-                    if fields:
-                        set_cl = ", ".join(f"{k}=?" for k in fields)
-                        db.execute(f"UPDATE crm_contacts SET {set_cl}, updated=? WHERE id=?", [*fields.values(), now, cid])
-                    if "tags" in body:
-                        db.execute("DELETE FROM crm_tags WHERE contact_id=?", (cid,))
-                        for tag in body["tags"]:
-                            tag = tag.strip()
-                            if tag:
-                                try: db.execute("INSERT INTO crm_tags (contact_id,tag) VALUES (?,?)", (cid, tag))
-                                except Exception: pass
-                    db.commit()
-                    _crm_version += 1
-                    return self._json({"ok": True})
-                if method == "DELETE":
-                    db.execute("UPDATE crm_contacts SET deleted=? WHERE id=?", (now, cid))
-                    db.commit()
-                    _crm_version += 1
-                    return self._json({"ok": True})
-
-            # POST /api/crm/contacts/:id/interactions
-            _m_ix_c = re.match(r"^/api/crm/contacts/([^/]+)/interactions$", path)
-            if _m_ix_c and method == "POST":
-                cid = _m_ix_c.group(1)
-                body = self._read_body()
-                ix_id = _csec.token_urlsafe(10)
-                db.execute(
-                    "INSERT INTO crm_interactions (id,contact_id,date,type,notes,follow_up_date,follow_up_note,created,updated) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (ix_id, cid, body.get("date", today), body.get("type","other"),
-                     body.get("notes",""), body.get("follow_up_date") or None,
-                     body.get("follow_up_note",""), now, now)
-                )
-                db.execute("UPDATE crm_contacts SET updated=? WHERE id=?", (now, cid))
-                db.commit()
-                _crm_version += 1
-                return self._json({"id": ix_id, "ok": True}, 201)
-
-            # PATCH/DELETE /api/crm/interactions/:id
-            _m_ix = re.match(r"^/api/crm/interactions/([^/]+)$", path)
-            if _m_ix:
-                ix_id = _m_ix.group(1)
-                if method == "PATCH":
-                    body = self._read_body()
-                    allowed_ix = {"date","type","notes","follow_up_date","follow_up_note"}
-                    fields = {k: v for k, v in body.items() if k in allowed_ix}
-                    if fields:
-                        set_cl = ", ".join(f"{k}=?" for k in fields)
-                        db.execute(f"UPDATE crm_interactions SET {set_cl}, updated=? WHERE id=?", [*fields.values(), now, ix_id])
-                        db.commit()
-                    _crm_version += 1
-                    return self._json({"ok": True})
-                if method == "DELETE":
-                    db.execute("DELETE FROM crm_interactions WHERE id=?", (ix_id,))
-                    db.commit()
-                    _crm_version += 1
-                    return self._json({"ok": True})
-
-            # GET /api/crm/followups
-            if method == "GET" and path == "/api/crm/followups":
-                rows = db.execute(
-                    "SELECT c.id,c.name,c.company,i.follow_up_date,i.follow_up_note "
-                    "FROM crm_interactions i JOIN crm_contacts c ON c.id=i.contact_id "
-                    "WHERE i.follow_up_date IS NOT NULL AND c.deleted IS NULL "
-                    "ORDER BY i.follow_up_date ASC"
-                ).fetchall()
-                return self._json([dict(r) for r in rows])
-
-            return self._json({"error": "not found"}, 404)
 
         # Session-specific routes: /api/sessions/<name>/<action>[/<subid>]
         m = re.match(r"^/api/sessions/([^/]+)(/([^/]+)(/([^/]+))?)?$", path)
@@ -22392,162 +19320,6 @@ p{{color:#888;margin:12px 0 28px;font-size:0.9rem;line-height:1.5}}
                 meta = _load_meta(name)
                 tracked = meta.get("tracked_files", [])
                 return self._json({"files": tracked})
-            if action == "stats":
-                cfg = parse_env_file(env_file)
-                stats = get_claude_stats(cfg.get("CC_DIR", ""))
-                return self._json(stats)
-            if action == "git":
-                wd = _session_work_dir(name)
-                if action_subid == "diff":
-                    file_path = qs.get("file", [""])[0]
-                    staged = qs.get("staged", ["0"])[0] == "1"
-                    cmd = ["git", "-C", wd, "diff"]
-                    if staged:
-                        cmd.append("--cached")
-                    if file_path:
-                        cmd.extend(["--", file_path])
-                    rd = subprocess.run(cmd, capture_output=True, text=True, timeout=10, errors="replace")
-                    return self._json({"diff": rd.stdout, "file": file_path})
-                detail = qs.get("detail", ["0"])[0] == "1"
-                cfg_g = parse_env_file(env_file)
-                info = _git_info(wd, detail=detail)
-                if detail:
-                    info["session_branch"] = cfg_g.get("CC_BRANCH", "")
-                return self._json(info)
-            if action == "memory":
-                mem_file = _session_mem_file(name)
-                wd = _session_work_dir(name)
-                if wd:
-                    _ensure_memory(name, wd)
-                content = mem_file.read_text(errors="replace") if mem_file.exists() else ""
-                return self._json({"content": content, "path": str(mem_file)})
-            return self._json({"error": "not found"}, 404)
-
-        if action == "tracked-files" and method in ("POST", "DELETE"):
-            meta = _load_meta(name)
-            tracked = meta.get("tracked_files", [])
-            body = self._read_body()
-            files = body.get("files", [])
-            if isinstance(files, str):
-                files = [files]
-            if method == "POST":
-                existing = set(tracked)
-                for fp in files:
-                    if fp and fp not in existing:
-                        tracked.append(fp)
-                        existing.add(fp)
-            else:  # DELETE
-                remove_set = set(files)
-                tracked = [f for f in tracked if f not in remove_set]
-            meta["tracked_files"] = tracked
-            _save_meta(name, meta)
-            return self._json({"ok": True, "files": tracked})
-
-        if method == "POST":
-            if action == "send":
-                body = self._read_body()
-                text = body.get("text", "")
-                if not text:
-                    return self._json({"error": "missing 'text'"}, 400)
-                wd = _session_work_dir(name)
-                if wd:
-                    _ensure_memory(name, wd)
-                ok, msg = send_text(name, text)
-                if ok:
-                    _update_meta(name, last_send=int(time.time()), last_send_text=text[:200])
-                # 409 = session exists but is not running (user-caused, not a server error)
-                code = 200 if ok else (409 if msg == "not running" else 500)
-                return self._json({"ok": ok, "message": msg}, code)
-            if action == "keys":
-                body = self._read_body()
-                keys = body.get("keys", "")
-                if not keys:
-                    return self._json({"error": "missing 'keys'"}, 400)
-                ok, msg = send_keys(name, keys)
-                if ok:
-                    _update_meta(name, last_send=int(time.time()))
-                code = 200 if ok else (409 if msg == "not running" else 500)
-                return self._json({"ok": ok, "message": msg}, code)
-            if action == "memory":
-                body = self._read_body()
-                content = body.get("content", "")
-                mem_file = _session_mem_file(name)
-                mem_file.write_text(content)
-                wd = _session_work_dir(name)
-                if wd:
-                    _write_claude_memory(name, wd)
-                return self._json({"ok": True})
-            if action == "git":
-                body = self._read_body()
-                branch = body.get("branch", "").strip()
-                create = bool(body.get("create", False))
-                use_worktree = bool(body.get("worktree", False))
-                wd = _session_work_dir(name)
-                if not wd:
-                    return self._json({"error": "session has no directory"}, 400)
-                if not branch:
-                    return self._json({"error": "branch name required"}, 400)
-                if not re.match(r'^[a-zA-Z0-9_./@\-]+$', branch):
-                    return self._json({"error": "invalid branch name"}, 400)
-                # Legacy: worktree param is accepted but we just create a branch now
-                if use_worktree and create:
-                    create = True  # fall through to branch creation below
-                cmd = ["git", "-C", wd, "checkout"]
-                if create:
-                    cmd.append("-b")
-                cmd.append(branch)
-                try:
-                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-                    if r.returncode == 0:
-                        return self._json({"ok": True, "branch": branch})
-                    return self._json({"ok": False, "error": (r.stderr or r.stdout).strip()}, 400)
-                except Exception as ex:
-                    return self._json({"ok": False, "error": str(ex)}, 500)
-            if action == "git-push":
-                # Send deploy instructions to the Claude session.
-                # Uses per-session tracked files if available, otherwise tells Claude
-                # to figure out which files to stage.
-                if not is_running(name):
-                    return self._json({"error": "session not running — start it first"}, 400)
-                meta_gp = _load_meta(name)
-                tracked = meta_gp.get("tracked_files", [])
-                cfg_gp = parse_env_file(env_file)
-                branch = cfg_gp.get("CC_BRANCH", "")
-                stage_instructions_branch = (
-                    "3. IMPORTANT: Only stage files YOU changed in this session — do NOT use `git add -A`. "
-                    "Use `git add <specific files>` for each file you modified.\n"
-                )
-                stage_instructions_main = (
-                    "2. IMPORTANT: Only stage files YOU changed in this session — do NOT use `git add -A`. "
-                    "Use `git add <specific files>` for each file you modified. "
-                    "Review `git diff` and only add files related to your task.\n"
-                )
-                if branch and branch != "none":
-                    # Legacy branch-based flow
-                    msg = (
-                        f"Deploy now. Your branch is `{branch}`. Run these steps:\n"
-                        f"1. `git stash` (if needed to allow checkout)\n"
-                        f"2. `git checkout {branch}` and `git stash pop` (if stashed)\n"
-                        f"{stage_instructions_branch}"
-                        f"4. `git commit` with a good commit message summarizing YOUR changes only\n"
-                        f"5. `git checkout main && git pull --ff-only origin main`\n"
-                        f"6. `git merge {branch}` (resolve conflicts if any)\n"
-                        f"7. `git push origin main`\n"
-                        f"8. `git checkout {branch}` (go back to your branch)\n"
-                        f"Do all steps now. If any step fails, fix it and continue."
-                    )
-                else:
-                    # Main-based flow (default — no branch)
-                    msg = (
-                        f"Deploy now. You are on `main`. Run these steps:\n"
-                        f"1. `git pull --ff-only origin main`\n"
-                        f"{stage_instructions_main}"
-                        f"3. `git commit` with a good commit message summarizing YOUR changes only\n"
-                        f"4. `git push origin main`\n"
-                        f"Do all steps now. If any step fails, fix it and continue."
-                    )
-                send_text(name, msg)
-                return self._json({"ok": True, "message": "deploy instructions sent to session"})
             if action == "start":
                 ok, msg = start_session(name)
                 meta = _load_meta(name)
@@ -22858,70 +19630,8 @@ p{{color:#888;margin:12px 0 28px;font-size:0.9rem;line-height:1.5}}
 # AUTO-UPDATE FROM GITHUB
 # ═══════════════════════════════════════════
 
-_AUTO_UPDATE_REPO = os.environ.get("AMUX_AUTO_UPDATE_REPO", "")   # e.g. "mixpeek/amux"
-_AUTO_UPDATE_BRANCH = os.environ.get("AMUX_AUTO_UPDATE_BRANCH", "main")
-_AUTO_UPDATE_INTERVAL = int(os.environ.get("AMUX_AUTO_UPDATE_INTERVAL", "60"))  # seconds
 
 
-def _auto_update_check(_state: dict = {}):
-    """Scheduled job: poll GitHub for changes and overwrite self if newer.
-    Uses mutable default dict to carry last_sha across ticks."""
-    import urllib.request as _ur, ast as _ast
-    repo   = _AUTO_UPDATE_REPO
-    branch = _AUTO_UPDATE_BRANCH
-    script = Path(__file__).resolve()
-    api_url = f"https://api.github.com/repos/{repo}/commits?path=amux-server.py&sha={branch}&per_page=1"
-    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/amux-server.py"
-    try:
-        req = _ur.Request(api_url, headers={"Accept": "application/vnd.github.v3+json"})
-        with _ur.urlopen(req, timeout=10) as resp:
-            commits = json.loads(resp.read())
-        if not commits:
-            return
-        sha = commits[0]["sha"]
-        if "last_sha" not in _state:
-            _state["last_sha"] = sha
-            return  # first poll — just record, don't update
-        if sha == _state["last_sha"]:
-            return
-        slog(f"[auto-update] new commit {sha[:8]}, downloading...")
-        with _ur.urlopen(raw_url, timeout=30) as resp:
-            new_content = resp.read()
-        try:
-            _ast.parse(new_content)
-        except SyntaxError as e:
-            slog(f"[auto-update] SKIP — syntax error in remote file: {e}")
-            _state["last_sha"] = sha
-            return
-        script.write_bytes(new_content)
-        _state["last_sha"] = sha
-        slog(f"[auto-update] updated to {sha[:8]} — file watcher will restart")
-        _sync_skills_from_github(_ur, repo, branch)
-    except Exception as e:
-        slog(f"[auto-update] error: {e}")
-
-
-def _sync_skills_from_github(_ur, repo, branch):
-    """Download skills/*.md from GitHub repo into ~/.amux/skills/."""
-    try:
-        api_url = f"https://api.github.com/repos/{repo}/contents/skills?ref={branch}"
-        req = _ur.Request(api_url, headers={"Accept": "application/vnd.github.v3+json"})
-        with _ur.urlopen(req, timeout=10) as resp:
-            files = json.loads(resp.read())
-        skills_dir = CC_HOME / "skills"
-        skills_dir.mkdir(parents=True, exist_ok=True)
-        synced = 0
-        for f in files:
-            if not f["name"].endswith(".md"):
-                continue
-            with _ur.urlopen(f["download_url"], timeout=10) as resp:
-                content = resp.read()
-            (skills_dir / f["name"]).write_bytes(content)
-            synced += 1
-        if synced:
-            slog(f"[auto-update] synced {synced} skills from {repo}")
-    except Exception as e:
-        slog(f"[auto-update] skills sync error: {e}")
 
 
 # ═══════════════════════════════════════════
@@ -22963,114 +19673,6 @@ def _watch_self(server):
 TLS_DIR = CC_HOME / "tls"
 
 
-def _get_tailscale_hostname() -> str:
-    """Get Tailscale MagicDNS hostname if available."""
-    for ts_bin in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]:
-        try:
-            r = subprocess.run([ts_bin, "status", "--self", "--json"],
-                               capture_output=True, text=True, timeout=5)
-            if r.returncode == 0:
-                import json as _json
-                data = _json.loads(r.stdout)
-                dns = data.get("Self", {}).get("DNSName", "")
-                return dns.rstrip(".")  # e.g. "desktop.tail5ce8f5.ts.net"
-        except Exception:
-            continue
-    return ""
-
-
-def _get_tailscale_ips() -> list:
-    """Get Tailscale IPs (v4 + v6) if available."""
-    for ts_bin in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]:
-        try:
-            r = subprocess.run([ts_bin, "status", "--self", "--json"],
-                               capture_output=True, text=True, timeout=5)
-            if r.returncode == 0:
-                import json as _json
-                data = _json.loads(r.stdout)
-                return data.get("Self", {}).get("TailscaleIPs", [])
-        except Exception:
-            continue
-    return []
-
-
-def _ensure_self_signed(lan_ip: str, extra_ips: list = None):
-    """Ensure a self-signed fallback cert exists covering localhost + IPs."""
-    cert_file = TLS_DIR / "cert.pem"
-    key_file = TLS_DIR / "key.pem"
-    if cert_file.exists() and key_file.exists():
-        return str(cert_file), str(key_file)
-    san_parts = ["DNS:localhost", "IP:127.0.0.1", f"IP:{lan_ip}"]
-    for ip in (extra_ips or []):
-        entry = f"IP:{ip}" if ":" not in ip else f"IP:{ip}"
-        if entry not in san_parts:
-            san_parts.append(entry)
-    san = ",".join(san_parts)
-    print(f"\033[2m  Generating self-signed TLS cert...\033[0m")
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-         "-keyout", str(key_file), "-out", str(cert_file),
-         "-days", "365", "-subj", "/CN=amux",
-         "-addext", f"subjectAltName={san}"],
-        capture_output=True, check=True,
-    )
-    return str(cert_file), str(key_file)
-
-
-def _ensure_tls(lan_ip: str) -> tuple:
-    """Ensure TLS cert exists. Returns (cert, key, hostname, fallback_ctx_or_None).
-
-    When a Tailscale cert is used, also generates a self-signed fallback cert
-    covering Tailscale IPs so that clients connecting via raw IP get a valid
-    cert (with a one-time browser warning) instead of ERR_CERT_COMMON_NAME_INVALID.
-    """
-    TLS_DIR.mkdir(parents=True, exist_ok=True)
-
-    # 1. Try Tailscale cert (real Let's Encrypt, trusted everywhere, no CA install)
-    ts_hostname = _get_tailscale_hostname()
-    if ts_hostname:
-        ts_cert = TLS_DIR / f"{ts_hostname}.crt"
-        ts_key = TLS_DIR / f"{ts_hostname}.key"
-        got_ts = ts_cert.exists() and ts_key.exists()
-        if not got_ts:
-            for ts_bin in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "tailscale"]:
-                try:
-                    print(f"\033[2m  Getting Tailscale cert for {ts_hostname}...\033[0m")
-                    r = subprocess.run(
-                        [ts_bin, "cert", "--cert-file", str(ts_cert), "--key-file", str(ts_key), ts_hostname],
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    if r.returncode == 0 and ts_cert.exists():
-                        got_ts = True
-                        break
-                except Exception:
-                    continue
-        if got_ts:
-            # Build a fallback self-signed ctx for raw-IP connections
-            ts_ips = _get_tailscale_ips()
-            fb_cert, fb_key = _ensure_self_signed(lan_ip, ts_ips)
-            fb_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            fb_ctx.load_cert_chain(fb_cert, fb_key)
-            return str(ts_cert), str(ts_key), ts_hostname, fb_ctx
-
-    # 2. Try mkcert (locally-trusted, no browser warnings on same machine)
-    cert_file = TLS_DIR / "cert.pem"
-    key_file = TLS_DIR / "key.pem"
-    if cert_file.exists() and key_file.exists():
-        return str(cert_file), str(key_file), "", None
-
-    if subprocess.run(["which", "mkcert"], capture_output=True).returncode == 0:
-        print(f"\033[2m  Generating trusted TLS cert with mkcert...\033[0m")
-        subprocess.run(
-            ["mkcert", "-cert-file", str(cert_file), "-key-file", str(key_file),
-             "localhost", "127.0.0.1", lan_ip],
-            capture_output=True, check=True,
-        )
-        return str(cert_file), str(key_file), "", None
-
-    # 3. Fallback: self-signed via openssl
-    fb_cert, fb_key = _ensure_self_signed(lan_ip)
-    return fb_cert, fb_key, "", None
 
 
 # ── Main ──
@@ -23094,136 +19696,37 @@ def _kill_stale_port(port: int):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8822
     lan_ip = get_lan_ip()
-    no_tls = "--no-tls" in sys.argv
 
-    # Kill any stale server process holding our port (e.g. zombie from Amux.app)
     _kill_stale_port(port)
-
-    # Initialize SQLite and migrate flat-file data on first run
     _init_db()
     _migrate_flat_to_sqlite()
     _init_default_sessions()
     _auto_resume_sessions()
-    _attach_log_streaming()  # re-attach pipe-pane for sessions surviving os.execv
-
-    # Pre-configure ~/.claude.json to skip interactive setup wizard
+    _attach_log_streaming()
     _init_claude_config()
 
-    # Retry binding in case port is in TIME_WAIT after a restart
     for _attempt in range(10):
         try:
             server = ResilientHTTPSServer(("0.0.0.0", port), CCHandler)
             break
         except OSError as e:
-            if e.errno == 48 and _attempt < 9:  # Address already in use
+            if e.errno == 48 and _attempt < 9:
                 slog(f"[startup] port {port} busy, retrying ({_attempt + 1}/10)...")
                 time.sleep(2)
             else:
                 raise
 
-    scheme = "http"
-    ts_hostname = ""
-    if not no_tls:
-        try:
-            cert, key, ts_hostname, fb_ctx = _ensure_tls(lan_ip)
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(cert, key)
-            # SNI callback: use Tailscale cert for hostname, fallback for IPs
-            if ts_hostname and fb_ctx:
-                def _sni_cb(sock, server_name, orig_ctx):
-                    if server_name != ts_hostname:
-                        sock.context = fb_ctx
-                ctx.sni_callback = _sni_cb
-            server.ssl_ctx = ctx  # per-connection TLS in process_request_thread()
-            scheme = "https"
-        except Exception as e:
-            print(f"\033[33m  TLS setup failed ({e}), falling back to HTTP\033[0m")
-
     print(f"\033[1m\033[34mamux\033[0m web dashboard running")
-    print(f"  Local:   {scheme}://localhost:{port}")
-    if ts_hostname:
-        print(f"  Tailscale: {scheme}://{ts_hostname}:{port}")
-    print(f"  Network: {scheme}://{lan_ip}:{port}")
-    if ts_hostname:
-        print(f"\n  Open on your phone → \033[1m{scheme}://{ts_hostname}:{port}\033[0m")
-    else:
-        print(f"\n  Open on your phone → {scheme}://{lan_ip}:{port}")
-    if scheme == "https":
-        if ts_hostname:
-            print(f"\033[32m  ✓ Tailscale HTTPS — trusted cert, no setup needed on phone\033[0m")
-        else:
-            print(f"\033[32m  ✓ HTTPS enabled — service worker & offline mode will work\033[0m")
-    else:
-        print(f"\033[33m  ⚠ HTTP only — offline mode requires HTTPS on non-localhost\033[0m")
+    print(f"  Local:   http://localhost:{port}")
+    print(f"  Network: http://{lan_ip}:{port}")
     print(f"\033[2m  Auto-reload active — editing amux-server.py will restart\033[0m")
     print(f"\n\033[2mPress Ctrl-C to stop\033[0m")
 
-    # Plain HTTP cert server (so phones can fetch cert before trusting it)
-    if scheme == "https":
-        def _cert_server(port):
-            from http.server import HTTPServer, BaseHTTPRequestHandler
-            class H(BaseHTTPRequestHandler):
-                def do_GET(self):
-                    # Serve any .crt/.pem file in TLS_DIR by name, plus /api/cert legacy path
-                    import urllib.parse
-                    req = urllib.parse.unquote(self.path.split("?")[0]).lstrip("/")
-                    served = None
-                    if req == "api/cert":
-                        p = TLS_DIR / "cert.pem"
-                        if p.exists():
-                            served = (p, "application/x-pem-file", "amux.pem")
-                    elif req and (req.endswith(".crt") or req.endswith(".pem")):
-                        p = TLS_DIR / req
-                        if p.exists():
-                            fname = p.name
-                            served = (p, "application/x-x509-ca-cert", fname)
-                    if served:
-                        p, ctype, fname = served
-                        body = p.read_bytes()
-                        self.send_response(200)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                    else:
-                        self.send_response(301)
-                        self.send_header("Location", f"https://{self.headers.get('Host', 'localhost').split(':')[0]}:{port}/")
-                        self.end_headers()
-                def log_message(self, *a): pass
-            class IPv4HTTPServer(HTTPServer):
-                address_family = socket.AF_INET
-                allow_reuse_address = True
-                allow_reuse_port = True
-            for _att in range(10):
-                try:
-                    IPv4HTTPServer(("0.0.0.0", port + 1), H).serve_forever()
-                    break
-                except OSError:
-                    if _att < 9:
-                        time.sleep(2)
-                    # silently give up after retries — cert server is optional
-        threading.Thread(target=_cert_server, args=(port,), daemon=True).start()
-        print(f"  Cert:    http://{lan_ip}:{port + 1}/api/cert")
-
-    # Register all recurring jobs with the unified scheduler
-    schedule_job(_yolo_loop,             interval=3,                    name="yolo",        initial_delay=3)
-    schedule_job(_snapshot_loop,         interval=60,                   name="snapshot",    initial_delay=0)
-    schedule_job(_refresh_token_cache,   interval=120,                  name="token_cache", initial_delay=5)
-    schedule_job(_email_sync_job,        interval=_EMAIL_SYNC_INTERVAL, name="email_sync",  initial_delay=20)
-    if _AUTO_UPDATE_REPO:
-        slog(f"[auto-update] watching {_AUTO_UPDATE_REPO}@{_AUTO_UPDATE_BRANCH} every {_AUTO_UPDATE_INTERVAL}s")
-        schedule_job(_auto_update_check, interval=_AUTO_UPDATE_INTERVAL, name="auto_update", initial_delay=_AUTO_UPDATE_INTERVAL)
-
-    # Start file watcher thread
+    schedule_job(_snapshot_loop, interval=60, name="snapshot", initial_delay=0)
     watcher = threading.Thread(target=_watch_self, args=(server,), daemon=True)
     watcher.start()
-
-    # Initial snapshot immediately, then unified scheduler takes over
     threading.Thread(target=_snapshot_all_sessions, daemon=True).start()
     threading.Thread(target=_scheduler_loop, daemon=True).start()
-    # Warm the metrics cache in background so first UI open is fast
-    threading.Thread(target=_refresh_metrics_cache, daemon=True).start()
 
     try:
         server.serve_forever()
